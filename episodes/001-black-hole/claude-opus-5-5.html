@@ -1,0 +1,610 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Birth of a Black Hole</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+  canvas { display: block; width: 100vw; height: 100vh; object-fit: contain; }
+  #hint {
+    position: fixed; left: 50%; bottom: 22px; transform: translateX(-50%);
+    font: 500 12px/1.2 -apple-system, "Helvetica Neue", Arial, sans-serif;
+    letter-spacing: .18em; text-transform: uppercase; color: rgba(255,255,255,.55);
+    padding: 8px 14px; border: 1px solid rgba(255,255,255,.18); border-radius: 999px;
+    background: rgba(0,0,0,.35); cursor: pointer; user-select: none; transition: opacity .6s;
+  }
+  #hint.hidden { opacity: 0; pointer-events: none; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="hint">Click or press any key for sound</div>
+
+<script id="fs" type="x-shader/x-fragment">#version 300 es
+precision highp float;
+uniform vec2 uRes;
+uniform float uTime;
+out vec4 fragColor;
+
+#define PI  3.14159265359
+#define TAU 6.28318530718
+
+// ---------------------------------------------------------------- hashing / noise
+float hash12(vec2 p){ vec3 p3 = fract(vec3(p.xyx) * .1031); p3 += dot(p3, p3.yzx + 33.33); return fract((p3.x + p3.y) * p3.z); }
+float hash13(vec3 p3){ p3 = fract(p3 * .1031); p3 += dot(p3, p3.zyx + 31.32); return fract((p3.x + p3.y) * p3.z); }
+vec3  hash33(vec3 p3){ p3 = fract(p3 * vec3(.1031, .1030, .0973)); p3 += dot(p3, p3.yxz + 33.33); return fract((p3.xxy + p3.yxx) * p3.zyx); }
+
+float noise3(vec3 p){
+  vec3 i = floor(p), f = fract(p), u = f * f * (3. - 2. * f);
+  float a = hash13(i),               b = hash13(i + vec3(1,0,0));
+  float c = hash13(i + vec3(0,1,0)), d = hash13(i + vec3(1,1,0));
+  float e = hash13(i + vec3(0,0,1)), g = hash13(i + vec3(1,0,1));
+  float h = hash13(i + vec3(0,1,1)), k = hash13(i + vec3(1,1,1));
+  return mix(mix(mix(a,b,u.x), mix(c,d,u.x), u.y), mix(mix(e,g,u.x), mix(h,k,u.x), u.y), u.z);
+}
+float fbm(vec3 p){
+  float s = 0., a = .5;
+  for (int i = 0; i < 5; i++){ s += a * noise3(p); p = p * 2.02 + vec3(3.1, 1.7, 5.3); a *= .5; }
+  return s;
+}
+float fbm3(vec3 p){
+  float s = 0., a = .5;
+  for (int i = 0; i < 3; i++){ s += a * noise3(p); p = p * 2.03 + vec3(1.3, 7.1, 2.9); a *= .5; }
+  return s;
+}
+
+// ---------------------------------------------------------------- deep space background
+vec3 starField(vec3 d){
+  vec3 col = vec3(0.);
+  for (int L = 0; L < 3; L++){
+    float sc = 80. * pow(1.9, float(L));
+    vec3 p = d * sc;
+    vec3 id = floor(p), f = fract(p);
+    vec3 h = hash33(id + float(L) * 17.31);
+    vec3 o = .2 + .6 * hash33(id * 1.73 + 3.7);
+    float dd = length(f - o) / sc;
+    float b = h.y > .72 ? pow((h.y - .72) / .28, 3.) * (3.2 - float(L) * .7) : 0.;
+    float s = exp(-dd * dd / (0.00085 * 0.00085));
+    vec3 tint = mix(vec3(1., .72, .48), vec3(.62, .78, 1.), h.z);
+    col += tint * s * b * (0.85 + .15 * sin(uTime * (3. + h.x * 5.) + h.z * 40.));
+  }
+  return col;
+}
+
+vec3 nebula(vec3 d){
+  vec3 q = d * 1.6;
+  float n1 = fbm(q + vec3(0., 0., 1.3));
+  float n2 = fbm(q * 2.2 + n1 * 1.6 + vec3(5.2, 1.3, 2.8));
+  float band = exp(-pow(dot(d, normalize(vec3(.35, 1., .15))) * 2.3, 2.));
+  vec3 c = vec3(0.);
+  c += vec3(.36, .07, .46) * pow(n2, 3.) * 2.6;
+  c += vec3(.04, .24, .42) * pow(n1, 4.) * 3.2;
+  c += vec3(.65, .22, .08) * pow(max(n2 - .45, 0.), 2.) * 5.;
+  c *= .22 + .95 * band;
+  float lanes = smoothstep(.45, .78, fbm3(q * 3.5 + 7.));
+  c *= 1. - .7 * lanes * band;
+  return c * .5;
+}
+
+vec3 bgCol(vec3 d, float illum){
+  return nebula(d) * (1. + illum) + starField(d);
+}
+
+// ---------------------------------------------------------------- accretion disk
+vec4 diskSample(vec3 hp, vec3 vel, float rs, float t){
+  const float rIn = 3.0, rOut = 14.0;
+  float rr = length(hp.xz);
+  if (rr < rIn * .85 || rr > rOut) return vec4(0.);
+
+  float ang   = atan(hp.z, hp.x);
+  float omega = 5.0 * pow(rr, -1.5);
+  float a2    = ang - omega * t;
+  vec2  cs    = vec2(cos(a2), sin(a2));
+  float lr    = log(rr);
+
+  float n1  = fbm(vec3(cs * 1.8, lr * 5.));
+  float n2  = fbm(vec3(cs * 4.5, lr * 15.) + n1 * 1.2);
+  float fil = smoothstep(.25, .85, n1 * .55 + n2 * .6);
+
+  float dens = smoothstep(rIn * .85, rIn * 1.1, rr) * smoothstep(rOut, rOut * .5, rr);
+  float T = pow(rIn / rr, .9);
+
+  vec3 cHot = vec3(1., .94, .80), cGold = vec3(1., .70, .30);
+  vec3 cAmb = vec3(1., .40, .09), cCrim = vec3(.62, .07, .03);
+  vec3 c = mix(cCrim, cAmb, smoothstep(.15, .45, T));
+  c = mix(c, cGold, smoothstep(.45, .70, T));
+  c = mix(c, cHot,  smoothstep(.70, .95, T));
+
+  // relativistic Doppler beaming + gravitational redshift
+  vec3  vDir = normalize(vec3(-hp.z, 0., hp.x));
+  float beta = clamp(sqrt(.5 * rs / rr), 0., .7);
+  float cosT = dot(vDir, -normalize(vel));
+  float gam  = inversesqrt(1. - beta * beta);
+  float g    = sqrt(max(1. - rs / rr, .05)) / (gam * (1. - beta * cosT));
+  float I    = pow(g, 3.5);
+  c = mix(c, vec3(.88, .93, 1.), clamp((g - 1.1) * .6, 0., .45));
+  c = mix(c, c * vec3(1., .45, .3), clamp((1. - g) * 1.3, 0., .65));
+
+  vec3 rgb = c * (.18 + 1.5 * fil) * (.35 + 2.2 * T * T) * I * dens * .8;
+
+  // spiralling embers: orbit faster than the gas and drift inward
+  float er = rr + t * .45;
+  float ea = ang - omega * 1.35 * t;
+  vec2  eg = vec2(er * 2.4, fract(ea / TAU) * 48.);
+  vec2  eid = floor(eg), ef = fract(eg);
+  eid.y = mod(eid.y, 48.);
+  float eh = hash12(eid);
+  if (eh > .78){
+    vec2 eo = .25 + .5 * vec2(hash12(eid + 3.1), hash12(eid + 7.7));
+    vec2 dv = (ef - eo) * vec2(1., .55);
+    float ember = exp(-dot(dv, dv) * 160.) * (eh - .78) * 6. * (.55 + .45 * sin(t * 9. + eh * 60.));
+    rgb += vec3(1., .62, .28) * ember * I * 2.2 * smoothstep(rOut, rOut * .7, rr);
+  }
+
+  float a = dens * clamp(.22 + .9 * fil, 0., 1.);
+  return vec4(rgb, a);
+}
+
+// ---------------------------------------------------------------- geodesic ray tracer
+vec3 traceScene(vec3 ro, vec3 rd, float rs, float diskVis, float ringAmt,
+                float jetAmt, float jetLen, float ignite, float illum, float t, float jit){
+  vec3 pos = ro, vel = rd;
+  vec3 hv = cross(pos, vel);
+  float h2 = dot(hv, hv);
+  vec3 col = vec3(0.);
+  float alpha = 0.;
+  float minR = 1e5;
+  bool cap = false;
+  float maxStep = jetAmt > 0. ? .42 : 2.5;
+
+  for (int i = 0; i < 340; i++){
+    float r = length(pos);
+    if (r < rs){ cap = true; break; }
+    if (r > 70. && dot(pos, vel) > 0.) break;
+
+    float dt = clamp(.065 * r, .02, maxStep);
+    if (i == 0) dt *= jit;
+    vec3 prev = pos;
+    vel += (-1.5 * rs * h2 * pos / (r * r * r * r * r)) * dt;
+    pos += vel * dt;
+    minR = min(minR, length(pos));
+
+    // twin relativistic polar jets (volumetric)
+    if (jetAmt > 0.){
+      float ay = abs(pos.y);
+      if (ay < jetLen + 6.){
+        float rho  = length(pos.xz);
+        float w    = .12 + .07 * ay;
+        float core = exp(-rho * rho / (w * w * .25));
+        float halo = exp(-rho * rho / (w * w * 4.));
+        float len  = smoothstep(jetLen, jetLen * .55, ay) * smoothstep(rs * .9, rs * 2.2, ay);
+        float knot = .5 + .5 * noise3(vec3(rho * 2., ay * .7 - t * 32., pos.y > 0. ? 0. : 9.));
+        vec3 jc = (vec3(.9, .97, 1.) * core * 2.6 + vec3(.22, .62, 1.) * halo * .55) * knot * len / (1. + ay * .04);
+        vec2 b = vec2(rho, ay - 1.8 * rs);
+        float ig = ignite * exp(-dot(b, b) * 3.) * 2.5;
+        col += (1. - alpha) * (jc * jetAmt * 1.25 + vec3(.8, .95, 1.) * ig) * dt;
+      }
+    }
+
+    // thin accretion disk in the y = 0 plane (every crossing -> primary + lensed images)
+    if (diskVis > 0. && prev.y * pos.y < 0.){
+      float f = prev.y / (prev.y - pos.y);
+      vec3 hp = mix(prev, pos, f);
+      vec4 d = diskSample(hp, vel, rs, t) * diskVis;
+      col   += (1. - alpha) * d.rgb;
+      alpha += (1. - alpha) * d.a;
+      if (alpha > .985) break;
+    }
+  }
+
+  if (!cap) col += (1. - alpha) * bgCol(normalize(vel), illum);
+
+  // razor-thin photon ring just outside the photon sphere (1.5 rs)
+  if (!cap && rs > .01){
+    float ring = exp(-max(minR - 1.5 * rs, 0.) / (.03 * rs));
+    col += (1. - .6 * alpha) * vec3(1., .86, .62) * ring * 2.4 * ringAmt;
+  }
+  return col;
+}
+
+vec3 aces(vec3 x){
+  return clamp((x * (2.51 * x + .03)) / (x * (2.43 * x + .59) + .14), 0., 1.);
+}
+
+// ---------------------------------------------------------------- main
+void main(){
+  float t = clamp(uTime, 0., 12.);
+  vec2 p = (gl_FragCoord.xy - .5 * uRes) / uRes.y;
+
+  float roll = .035 * sin(t * .45) * smoothstep(4.5, 8., t);
+  float cr = cos(roll), sr = sin(roll);
+  p = mat2(cr, -sr, sr, cr) * p;
+
+  float r = length(p);
+  float ang = atan(p.y, p.x);
+  vec2 ap = vec2(cos(ang), sin(ang));
+
+  // ---- camera: slow drift, then orbit + push-in after the black hole forms
+  float ct   = max(t - 4.2, 0.);
+  float push = smoothstep(4.2, 12., t);
+  float az   = -.35 + .012 * t + .16 * ct + .018 * ct * ct;
+  float el   = mix(.09, .2, smoothstep(4.5, 11., t));
+  float dist = mix(36., 19., push);
+  vec3 ro = dist * vec3(sin(az) * cos(el), sin(el), cos(az) * cos(el));
+  vec3 fw = normalize(-ro);
+  vec3 rt = normalize(cross(fw, vec3(0., 1., 0.)));
+  vec3 up = cross(rt, fw);
+
+  // ---- phase timing
+  float tf      = t - 3.6;                                // singularity moment
+  float k       = clamp((t - 1.8) / 1.8, 0., 1.);         // collapse progress
+  float heat    = pow(k, 1.5);
+  float starLum = 1. - smoothstep(3.25, 3.62, t);
+  float rs      = smoothstep(3.6, 5.6, t);                // horizon radius grows
+  float diskVis = smoothstep(4.8, 7.0, t);
+  float ringAmt = smoothstep(4.6, 6.5, t);
+  float jetAmt  = smoothstep(10.45, 10.75, t);
+  float jetLen  = mix(1.5, 52., pow(clamp((t - 10.5) / 1.5, 0., 1.), .55));
+  float ignite  = t > 10.5 ? exp(-(t - 10.5) * 3.) : 0.;
+
+  // ---- gravitational ripples warp the background while the core compresses
+  float rippleA = smoothstep(.8, 3.4, t) * (1. - smoothstep(3.6, 3.95, t));
+  float rip  = rippleA * (.010 + .012 * k) * sin(r * 55. - t * 14. * (1. + k)) * exp(-r * 2.2);
+  float pull = rippleA * .004 / (r + .05);
+  vec2 pb = p * (1. - pull) + (p / (r + 1e-5)) * rip;
+
+  // ---- supernova shockwave geometry (screen space, centred on the collapse)
+  float shockR = tf > 0. ? 1.55 * (1. - exp(-tf * .75)) + .02 : 0.;
+  float illum = starLum * .7 / (1. + r * r * 10.);
+  if (tf > 0.) illum += 2.6 * exp(-tf * .6) * smoothstep(shockR + .15, shockR - .25, r) + 1.5 * exp(-tf * 2.5);
+
+  vec3 rd  = normalize(fw * 1.6 + pb.x * rt + pb.y * up);
+  float jit = .5 + .5 * hash12(gl_FragCoord.xy + fract(t * 7.13) * 91.7);
+
+  vec3 col;
+  if (rs > .002) col = traceScene(ro, rd, rs, diskVis, ringAmt, jetAmt, jetLen, ignite, illum, t, jit);
+  else           col = bgCol(rd, illum);
+
+  // ---- volumetric cosmic dust (lit by the star, then by the shockwave)
+  if (t < 8.){
+    float dn  = fbm3(vec3(p * 3.5 + vec2(t * .02, 0.), t * .05));
+    float dn2 = fbm3(vec3(p * 9. + dn * 1.5, t * .08));
+    float dust = smoothstep(.35, .85, dn * .6 + dn2 * .55) * (1. - smoothstep(6., 8., t));
+    float light = starLum / (1. + r * r * 12.);
+    col *= 1. - dust * .55 * (1. - rs * .5);
+    col += vec3(1., .42, .14) * dust * light * .6;
+    col += vec3(.45, .55, 1.) * dust * illum * .06 * step(0., tf);
+  }
+
+  // ---- the dying star
+  if (t < 3.62){
+    float R = .27 * (1. - pow(k, 2.6)) * (1. + .015 * sin(t * 7.) + .045 * k * sin(t * 43.));
+    float aa = 1.5 / uRes.y;
+    float starMask = 0.;
+    vec3 starCol = vec3(0.);
+    if (r < R){
+      vec2 sp = p / R;
+      float z = sqrt(max(1. - dot(sp, sp), 0.));
+      vec3 n = vec3(sp, z);
+      float ca = cos(t * .25), sa = sin(t * .25);
+      n.xz = mat2(ca, -sa, sa, ca) * n.xz;
+      float w  = fbm(n * 3. + vec3(0., 0., t * .4));
+      float g  = fbm(n * 7. + w * 2.5 + vec3(t * .2));
+      float ce = fbm3(n * 18. + g * 2. + t * .3);
+      float turb = g * .7 + ce * .5;
+      vec3 c = mix(vec3(.85, .16, .01), vec3(1., .5, .08), smoothstep(.35, .75, turb));
+      c = mix(c, vec3(1., .8, .45), smoothstep(.72, .95, turb));
+      c *= (.35 + .65 * pow(z, .6)) * 1.15;
+      c = mix(c, vec3(1., .97, .95) * 6., heat * heat * .85);
+      starCol = c;
+      starMask = smoothstep(R, R - aa, r);
+    }
+    // solar corona rays
+    float dr = max(r - R * .95, 0.);
+    float rays  = pow(fbm3(vec3(ap * 4., r * 1.2 - t * .5)), 3.5) * 1.6;
+    float rays2 = pow(noise3(vec3(ap * 14., t * .3 + r * .5)), 6.) * 2.;
+    float fall  = exp(-dr / (R * .35 + .004));
+    float glow  = R * R / (r * r + R * R * .2);
+    vec3 cc = mix(vec3(1., .32, .04), vec3(1., .7, .3), fall);
+    cc = mix(cc, vec3(.8, .95, 1.), heat);
+    vec3 corona = cc * (fall * 1.2 + (rays + rays2) * exp(-dr / (R * .9 + .01)) * .9 + glow * .18);
+    // infalling streaks during the collapse
+    float inflow = k * k * pow(noise3(vec3(ap * 22., r * 7. + t * 14.)), 5.) * exp(-r * 3.5) * 5.;
+    corona += vec3(1., .75, .5) * inflow;
+    corona *= (1. - starMask) * (1. - smoothstep(3.45, 3.62, t));
+    col = mix(col, starCol, starMask) + corona;
+  }
+
+  // ---- singularity pinpoint at ~3.6 s
+  float F = smoothstep(3.05, 3.6, t) * exp(-max(tf, 0.) * 2.4);
+  col += vec3(.75, .95, 1.) * F * (.0007 / (r * r + .00012));
+  col += vec3(.6, .85, 1.) * F * (exp(-abs(p.y) * 170.) * exp(-abs(p.x) * 2.4) * 1.6
+                                + exp(-abs(p.x) * 260.) * exp(-abs(p.y) * 6.) * .5);
+  col += vec3(.85, .95, 1.) * (tf > 0. ? exp(-tf * 14.) * 1.3 : exp(tf * 40.) * .35);
+
+  // ---- iridescent supernova shockwave with chromatic dispersion
+  if (tf > 0.){
+    float fade = exp(-tf * .5) * smoothstep(0., .05, tf);
+    float w  = .012 + .05 * tf;
+    float nA = fbm3(vec3(ap * 3., tf * .6));
+    float r0 = shockR * (1. + .08 * (nA - .5));
+    vec3 ring = vec3(exp(-pow((r - r0 * 1.04) / w, 2.)),
+                     exp(-pow((r - r0)        / w, 2.)),
+                     exp(-pow((r - r0 * .96)  / w, 2.)));
+    vec3 iri = .55 + .45 * cos(TAU * (vec3(0., .33, .67) + ang / TAU * 2. + r * 2. + tf * .3));
+    col += ring * (.6 + iri) * fade * 3. * (.6 + .8 * nA);
+    float inside = smoothstep(r0, r0 - .3, r);
+    float fil = fbm3(vec3(p * 6. / (shockR + .1), tf * .5));
+    col += vec3(.5, .6, 1.) * inside * pow(fil, 3.) * fade * 1.4 * (1. - smoothstep(4.8, 6.5, t));
+  }
+
+  // ---- jet ignition bloom
+  col += vec3(.6, .9, 1.) * ignite * .25 / (1. + r * r * 60.);
+
+  // ---- grade
+  col = aces(col * 1.05);
+  col = pow(col, vec3(1. / 2.2));
+  col *= 1. - .38 * dot(p * .95, p * .95);
+  col += (hash12(gl_FragCoord.xy + fract(t * 13.7) * 311.) - .5) * .022;
+  col *= smoothstep(0., .7, t);
+  fragColor = vec4(clamp(col, 0., 1.), 1.);
+}
+</script>
+
+<script>
+(() => {
+  'use strict';
+  const DURATION = 12;
+  window.__shaderStatus = 'pending';
+  window.__duration = DURATION;
+
+  const canvas = document.getElementById('c');
+  const hint = document.getElementById('hint');
+  const qs = new URLSearchParams(location.search);
+  if (qs.get('ui') === '0' || navigator.webdriver) hint.classList.add('hidden');
+
+  const gl = canvas.getContext('webgl2', { preserveDrawingBuffer: true, antialias: false, alpha: false });
+  if (!gl) { window.__shaderStatus = 'error: WebGL2 unavailable'; return; }
+
+  const VS = `#version 300 es
+  void main(){ vec2 p = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2); gl_Position = vec4(p * 2. - 1., 0., 1.); }`;
+
+  function compile(type, src) {
+    const s = gl.createShader(type);
+    gl.shaderSource(s, src); gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+    return s;
+  }
+  let prog;
+  try {
+    prog = gl.createProgram();
+    gl.attachShader(prog, compile(gl.VERTEX_SHADER, VS));
+    gl.attachShader(prog, compile(gl.FRAGMENT_SHADER, document.getElementById('fs').textContent));
+    gl.linkProgram(prog);
+    if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(prog));
+  } catch (e) {
+    window.__shaderStatus = 'error: ' + e.message;
+    console.error(e);
+    return;
+  }
+  gl.useProgram(prog);
+  gl.bindVertexArray(gl.createVertexArray());
+  const uRes = gl.getUniformLocation(prog, 'uRes');
+  const uTime = gl.getUniformLocation(prog, 'uTime');
+
+  function resize() {
+    let w, h;
+    if (qs.get('w') && qs.get('h')) { w = +qs.get('w'); h = +qs.get('h'); }
+    else {
+      const cw = innerWidth, ch = innerHeight;
+      const scale = Math.min(window.devicePixelRatio || 1, Math.sqrt(2.2e6 / (cw * ch)));
+      w = Math.round(cw * scale); h = Math.round(ch * scale);
+    }
+    if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+  }
+
+  function draw(t) {
+    resize();
+    gl.viewport(0, 0, canvas.width, canvas.height);
+    gl.uniform2f(uRes, canvas.width, canvas.height);
+    gl.uniform1f(uTime, Math.min(Math.max(t, 0), DURATION));
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+  }
+
+  // ---------------- deterministic capture API
+  let manual = false;
+  window.renderAt = function (t) {
+    manual = true;
+    hint.classList.add('hidden');
+    draw(+t || 0);
+    gl.finish();
+    return window.__shaderStatus;
+  };
+
+  // ---------------- procedural stereo audio (rendered offline, deterministic)
+  function mulberry32(a) {
+    return function () {
+      a |= 0; a = a + 0x6D2B79F5 | 0;
+      let t = Math.imul(a ^ a >>> 15, 1 | a);
+      t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+      return ((t ^ t >>> 14) >>> 0) / 4294967296;
+    };
+  }
+
+  function synthAudio() {
+    const OAC = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+    if (!OAC) return Promise.reject(new Error('no OfflineAudioContext'));
+    const SR = 44100, N = SR * DURATION;
+    const ctx = new OAC(2, N, SR);
+    const rnd = mulberry32(1337);
+
+    const noiseBuf = ctx.createBuffer(2, N, SR);
+    for (let c = 0; c < 2; c++) { const d = noiseBuf.getChannelData(c); for (let i = 0; i < N; i++) d[i] = rnd() * 2 - 1; }
+
+    const master = ctx.createGain();
+    const comp = ctx.createDynamicsCompressor();
+    comp.threshold.value = -16; comp.ratio.value = 4; comp.attack.value = .004; comp.release.value = .25;
+    master.connect(comp).connect(ctx.destination);
+    env(master.gain, [[0, .85], [11.82, .85], [12, 0]]);
+
+    const irLen = SR * 4, ir = ctx.createBuffer(2, irLen, SR);
+    for (let c = 0; c < 2; c++) { const d = ir.getChannelData(c); for (let i = 0; i < irLen; i++) d[i] = (rnd() * 2 - 1) * Math.pow(1 - i / irLen, 3.2); }
+    const verb = ctx.createConvolver(); verb.buffer = ir;
+    const wet = gain(.45); verb.connect(wet).connect(master);
+
+    function env(param, pts) {
+      param.setValueAtTime(pts[0][1], pts[0][0]);
+      for (let i = 1; i < pts.length; i++) param.linearRampToValueAtTime(pts[i][1], pts[i][0]);
+    }
+    function gain(v = 0) { const g = ctx.createGain(); g.gain.value = v; return g; }
+    function osc(type, f) { const o = ctx.createOscillator(); o.type = type; o.frequency.value = f; o.start(0); o.stop(DURATION); return o; }
+    function noise() { const s = ctx.createBufferSource(); s.buffer = noiseBuf; s.start(0); return s; }
+    function pan(v) { const p = ctx.createStereoPanner(); p.pan.value = v; return p; }
+    function filt(type, f, q = 1) { const b = ctx.createBiquadFilter(); b.type = type; b.frequency.value = f; b.Q.value = q; return b; }
+    function out(node, dry = 1, send = 0) {
+      node.connect(gain(dry)).connect(master);
+      if (send) node.connect(gain(send)).connect(verb);
+    }
+
+    // 1. deep sub-bass drone (with pre-impact silence 3.40–3.60)
+    const droneG = gain(0);
+    env(droneG.gain, [[0, 0], [2.5, .35], [3.3, .5], [3.4, 0], [3.62, 0], [3.75, .42], [6, .32], [10.4, .38], [11.2, .52], [12, .45]]);
+    const trem = gain(1); const lfo = osc('sine', .23); const lfoG = gain(.18); lfo.connect(lfoG).connect(trem.gain);
+    trem.connect(droneG);
+    osc('sine', 36.71).connect(pan(-.45)).connect(trem);
+    osc('sine', 36.95).connect(pan(.45)).connect(trem);
+    osc('triangle', 73.42).connect(filt('lowpass', 180)).connect(gain(.3)).connect(trem);
+    out(droneG, 1, .15);
+
+    // 2. tension sweep (1.0 → 3.4 s)
+    const swG = gain(0);
+    env(swG.gain, [[0, 0], [1.0, 0], [3.35, .2], [3.4, 0]]);
+    const bp = filt('bandpass', 200, 6);
+    bp.frequency.setValueAtTime(200, 1.0); bp.frequency.exponentialRampToValueAtTime(3800, 3.4);
+    [[60, -.5], [60.8, .5]].forEach(([f, pn]) => {
+      const o = osc('sawtooth', f);
+      o.frequency.setValueAtTime(f, 1.0); o.frequency.exponentialRampToValueAtTime(f * 14.5, 3.4);
+      o.connect(pan(pn)).connect(bp);
+    });
+    const nbp = filt('bandpass', 300, 3);
+    nbp.frequency.setValueAtTime(300, 1.0); nbp.frequency.exponentialRampToValueAtTime(6000, 3.4);
+    noise().connect(nbp).connect(gain(.7)).connect(bp);
+    bp.connect(swG); out(swG, 1, .3);
+
+    // 3. resonant supernova boom at 3.6 s
+    const boom = osc('sine', 150);
+    boom.frequency.setValueAtTime(150, 3.6); boom.frequency.exponentialRampToValueAtTime(28, 5.4);
+    const boomG = gain(0);
+    boomG.gain.setValueAtTime(0, 0); boomG.gain.setValueAtTime(0, 3.6);
+    boomG.gain.linearRampToValueAtTime(1.0, 3.606); boomG.gain.exponentialRampToValueAtTime(.001, 7.2);
+    boom.connect(boomG); out(boomG, 1, .5);
+    [[55, -.3, .35], [82.4, .3, .22], [110, 0, .12]].forEach(([f, pn, a]) => {
+      const g = gain(0);
+      g.gain.setValueAtTime(0, 3.6); g.gain.linearRampToValueAtTime(a, 3.62); g.gain.exponentialRampToValueAtTime(.001, 8.5);
+      osc('sine', f).connect(pan(pn)).connect(g); out(g, 1, .7);
+    });
+    const blp = filt('lowpass', 3000, .7);
+    blp.frequency.setValueAtTime(3000, 3.6); blp.frequency.exponentialRampToValueAtTime(70, 6.2);
+    const bnG = gain(0);
+    bnG.gain.setValueAtTime(0, 3.6); bnG.gain.linearRampToValueAtTime(.9, 3.605); bnG.gain.exponentialRampToValueAtTime(.001, 6.8);
+    noise().connect(blp).connect(bnG); out(bnG, 1, .8);
+    const crG = gain(0);
+    crG.gain.setValueAtTime(0, 3.6); crG.gain.linearRampToValueAtTime(.5, 3.602); crG.gain.exponentialRampToValueAtTime(.001, 3.9);
+    noise().connect(filt('highpass', 2200)).connect(crG); out(crG, 1, .6);
+
+    // 4. swelling warm harmonic chord (A add9)
+    const chordLP = filt('lowpass', 250, .8);
+    env(chordLP.frequency, [[0, 250], [5, 250], [9.5, 1800], [10.4, 1500], [11.2, 4200], [12, 3800]]);
+    const chordG = gain(0);
+    env(chordG.gain, [[0, 0], [5, 0], [9.5, 1], [10.4, .9], [11.3, 1.25], [11.85, 1.05], [12, 0]]);
+    const freqs = [110, 164.81, 220, 277.18, 329.63, 493.88, 659.26];
+    freqs.forEach((f, i) => {
+      const pn = (i / (freqs.length - 1)) * 1.4 - .7;
+      const vg = gain(.042 * (i > 4 ? .6 : 1));
+      [-7, 7].forEach(cents => { const o = osc('sawtooth', f); o.detune.value = cents; o.connect(vg); });
+      vg.connect(pan(pn)).connect(chordLP);
+    });
+    osc('sine', 55).connect(gain(.12)).connect(chordLP);
+    chordLP.connect(chordG); out(chordG, .9, .5);
+
+    // 5. plasma shimmer
+    const shG = gain(0);
+    env(shG.gain, [[0, 0], [6, 0], [9, .6], [11.5, 1], [12, 0]]);
+    [1760, 2217.46, 2637.02, 3322.44, 3520, 4434.92].forEach(f => {
+      const tg = gain(.5); const l = osc('sine', 5 + rnd() * 7); const lg = gain(.5); l.connect(lg).connect(tg.gain);
+      osc('sine', f * (1 + (rnd() - .5) * .002)).connect(tg).connect(gain(.016)).connect(pan(rnd() * 1.6 - .8)).connect(shG);
+    });
+    noise().connect(filt('highpass', 7000)).connect(gain(.025)).connect(shG);
+    out(shG, 1, .6);
+
+    // 6. jet ignition whoosh + thump (10.5 s)
+    const jbp = filt('bandpass', 150, 1.8);
+    jbp.frequency.setValueAtTime(150, 10.5); jbp.frequency.exponentialRampToValueAtTime(5200, 11.95);
+    const jG = gain(0);
+    env(jG.gain, [[0, 0], [10.45, 0], [10.62, .55], [11.8, .38], [12, 0]]);
+    const jp = pan(-.7); env(jp.pan, [[0, -.7], [10.5, -.7], [12, .7]]);
+    noise().connect(jbp).connect(jG).connect(jp); out(jp, 1, .5);
+    const th = osc('sine', 95);
+    th.frequency.setValueAtTime(95, 10.5); th.frequency.exponentialRampToValueAtTime(38, 11.4);
+    const thG = gain(0);
+    thG.gain.setValueAtTime(0, 10.5); thG.gain.linearRampToValueAtTime(.6, 10.51); thG.gain.exponentialRampToValueAtTime(.001, 11.8);
+    th.connect(thG); out(thG, 1, .4);
+
+    return ctx.startRendering();
+  }
+
+  let audioPromise = null;
+  try { audioPromise = synthAudio(); audioPromise.catch(e => console.warn('audio synth failed', e)); }
+  catch (e) { console.warn('audio synth failed', e); }
+
+  let actx = null, audioStart = 0, playing = false;
+  async function startAudio() {
+    if (playing || !audioPromise || manual) return;
+    try {
+      const buf = await audioPromise;
+      actx = new (window.AudioContext || window.webkitAudioContext)();
+      await actx.resume();
+      const src = actx.createBufferSource();
+      src.buffer = buf; src.loop = true; src.connect(actx.destination);
+      audioStart = actx.currentTime + .05;
+      src.start(audioStart, 0);
+      playing = true;
+      hint.classList.add('hidden');
+    } catch (e) { console.warn('audio playback failed', e); }
+  }
+  hint.addEventListener('click', startAudio);
+  addEventListener('pointerdown', startAudio);
+  addEventListener('keydown', startAudio);
+
+  // ---------------- autoplay loop (synced to the audio clock when sound is on)
+  const t0 = performance.now();
+  function frame(now) {
+    if (!manual) {
+      let t;
+      if (playing) {
+        const el = actx.currentTime - audioStart - (actx.outputLatency || 0);
+        t = el < 0 ? 0 : el % DURATION;
+      } else {
+        t = ((now - t0) / 1000) % DURATION;
+      }
+      draw(t);
+    }
+    requestAnimationFrame(frame);
+  }
+
+  try {
+    draw(0);
+    const err = gl.getError();
+    if (err !== gl.NO_ERROR) throw new Error('GL error ' + err);
+    window.__shaderStatus = 'ok';
+  } catch (e) {
+    window.__shaderStatus = 'error: ' + e.message;
+    return;
+  }
+  addEventListener('resize', () => { if (manual) return; });
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
