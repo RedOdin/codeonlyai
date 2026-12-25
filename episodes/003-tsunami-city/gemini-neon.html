@@ -1,0 +1,1794 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Tsunami Hits a Neon Glass City — Gemini Neon</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #02050d;
+  }
+  canvas {
+    display: block;
+    width: 100%;
+    height: 100%;
+  }
+</style>
+</head>
+<body>
+<canvas id="gl"></canvas>
+<script>
+(() => {
+  'use strict';
+
+  const params = new URLSearchParams(window.location.search);
+  const manual = params.get('manual') === '1';
+  const reqW = parseInt(params.get('w'), 10);
+  const reqH = parseInt(params.get('h'), 10);
+
+  const canvas = document.getElementById('gl');
+  const width = (reqW > 0) ? reqW : (window.innerWidth || 980);
+  const height = (reqH > 0) ? reqH : (window.innerHeight || 550);
+  const dpr = manual ? 1 : Math.min(window.devicePixelRatio || 1, 2);
+  canvas.width = Math.round(width * dpr);
+  canvas.height = Math.round(height * dpr);
+  if (reqW > 0 && reqH > 0) {
+    canvas.style.width = reqW + 'px';
+    canvas.style.height = reqH + 'px';
+  }
+
+  const gl = canvas.getContext('webgl2', {
+    antialias: true,
+    preserveDrawingBuffer: true,
+    alpha: false,
+    depth: true,
+    powerPreference: 'high-performance'
+  });
+
+  if (!gl) {
+    window.__shaderStatus = 'WebGL2 not supported';
+    return;
+  }
+
+  const extColorFloat = gl.getExtension('EXT_color_buffer_float');
+  const texInternalFormat = extColorFloat ? gl.RGBA16F : gl.RGBA8;
+  const texType = extColorFloat ? gl.HALF_FLOAT : gl.UNSIGNED_BYTE;
+
+  // ==================== DETERMINISTIC MATH & MATRICES ====================
+  const clamp = (x, a, b) => (x < a ? a : x > b ? b : x);
+  const mix = (a, b, t) => a + (b - a) * t;
+  const smoothstep = (e0, e1, x) => {
+    const t = clamp((x - e0) / (e1 - e0), 0, 1);
+    return t * t * (3 - 2 * t);
+  };
+
+  function mulberry32(seed) {
+    let a = seed >>> 0;
+    return () => {
+      a = (a + 0x6D2B79F5) >>> 0;
+      let t = Math.imul(a ^ (a >>> 15), 1 | a);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  function mat4Perspective(fovRad, aspect, near, far) {
+    const f = 1.0 / Math.tan(fovRad * 0.5);
+    const nf = 1.0 / (near - far);
+    return new Float32Array([
+      f / aspect, 0, 0, 0,
+      0, f, 0, 0,
+      0, 0, (far + near) * nf, -1,
+      0, 0, 2 * far * near * nf, 0
+    ]);
+  }
+
+  function mat4LookAt(eye, target, up) {
+    let zx = eye[0] - target[0], zy = eye[1] - target[1], zz = eye[2] - target[2];
+    let len = Math.hypot(zx, zy, zz) || 1;
+    zx /= len; zy /= len; zz /= len;
+    let xx = up[1] * zz - up[2] * zy;
+    let xy = up[2] * zx - up[0] * zz;
+    let xz = up[0] * zy - up[1] * zx;
+    len = Math.hypot(xx, xy, xz) || 1;
+    xx /= len; xy /= len; xz /= len;
+    let yx = zy * xz - zz * xy;
+    let yy = zz * xx - zx * xz;
+    let yz = zx * xy - zy * xx;
+    return new Float32Array([
+      xx, yx, zx, 0,
+      xy, yy, zy, 0,
+      xz, yz, zz, 0,
+      -(xx * eye[0] + xy * eye[1] + xz * eye[2]),
+      -(yx * eye[0] + yy * eye[1] + yz * eye[2]),
+      -(zx * eye[0] + zy * eye[1] + zz * eye[2]),
+      1
+    ]);
+  }
+
+  function mat4Mul(a, b) {
+    const out = new Float32Array(16);
+    for (let c = 0; c < 4; c++) {
+      for (let r = 0; r < 4; r++) {
+        out[c * 4 + r] =
+          a[0 * 4 + r] * b[c * 4 + 0] +
+          a[1 * 4 + r] * b[c * 4 + 1] +
+          a[2 * 4 + r] * b[c * 4 + 2] +
+          a[3 * 4 + r] * b[c * 4 + 3];
+      }
+    }
+    return out;
+  }
+
+  function compileShader(type, src) {
+    const sh = gl.createShader(type);
+    gl.shaderSource(sh, src);
+    gl.compileShader(sh);
+    if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
+      const log = gl.getShaderInfoLog(sh);
+      gl.deleteShader(sh);
+      throw new Error('Shader compile error: ' + log);
+    }
+    return sh;
+  }
+
+  function createProgram(vsSrc, fsSrc) {
+    const vs = compileShader(gl.VERTEX_SHADER, vsSrc);
+    const fs = compileShader(gl.FRAGMENT_SHADER, fsSrc);
+    const prog = gl.createProgram();
+    gl.attachShader(prog, vs);
+    gl.attachShader(prog, fs);
+    gl.linkProgram(prog);
+    gl.deleteShader(vs);
+    gl.deleteShader(fs);
+    if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+      const log = gl.getProgramInfoLog(prog);
+      gl.deleteProgram(prog);
+      throw new Error('Program link error: ' + log);
+    }
+    return prog;
+  }
+
+  // ==================== SHARED GLSL CHUNKS ====================
+  const GLSL_NOISE = `#version 300 es
+  precision highp float;
+  float hash12(vec2 p) {
+    vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.x + p3.y) * p3.z);
+  }
+  float vnoise(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    float a = hash12(i);
+    float b = hash12(i + vec2(1.0, 0.0));
+    float c = hash12(i + vec2(0.0, 1.0));
+    float d = hash12(i + vec2(1.0, 1.0));
+    return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+  }
+  float fbm(vec2 p) {
+    float v = 0.0;
+    float a = 0.5;
+    mat2 m = mat2(0.80, -0.60, 0.60, 0.80);
+    for (int i = 0; i < 4; i++) {
+      v += a * vnoise(p);
+      p = m * p * 2.04 + vec2(13.7, 7.3);
+      a *= 0.5;
+    }
+    return v;
+  }
+  `;
+
+  // ==================== 1. DEEP NOCTURNAL CYBERPUNK STORM SKY ====================
+  const FULLSCREEN_VS = `#version 300 es
+  precision highp float;
+  out vec2 vUv;
+  void main() {
+    vec2 p = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);
+    vUv = p;
+    gl_Position = vec4(p * 2.0 - 1.0, 0.9999, 1.0);
+  }`;
+
+  const SKY_FS = GLSL_NOISE + `
+  in vec2 vUv;
+  out vec4 fragColor;
+  uniform float uTime;
+  uniform float uLightning;
+  uniform float uImpactFlash;
+  uniform vec3 uCamPos;
+  uniform vec3 uCamRight;
+  uniform vec3 uCamUp;
+  uniform vec3 uCamFwd;
+  uniform float uAspect;
+  uniform float uTanHalfFov;
+
+  void main() {
+    vec2 ndc = vUv * 2.0 - 1.0;
+    vec3 rd = normalize(uCamFwd + uCamRight * (ndc.x * uAspect * uTanHalfFov) + uCamUp * (ndc.y * uTanHalfFov));
+
+    float elev = clamp(rd.y, -0.25, 1.0);
+    float horiz = exp(-abs(rd.y - 0.05) * 6.5);
+
+    // Rich dark cyberpunk midnight storm sky — deep contrast so neon city & cyan tsunami POP!
+    vec3 zenith = vec3(0.006, 0.014, 0.038);
+    vec3 midSky = vec3(0.016, 0.036, 0.088);
+    vec3 neonHaze = mix(vec3(0.03, 0.24, 0.42), vec3(0.38, 0.05, 0.28), smoothstep(-0.4, 0.45, sin(rd.x * 2.4 + 0.5)));
+    vec3 col = mix(midSky, zenith, smoothstep(0.0, 0.62, elev));
+    col += neonHaze * horiz * 0.65;
+
+    // Brooding dramatic storm clouds backlit by city neon & lightning flashes
+    if (rd.y > -0.04) {
+      vec2 cloudUv = rd.xz / (max(rd.y, 0.05) + 0.16) * 1.15;
+      cloudUv.y -= uTime * 0.14;
+      float c1 = fbm(cloudUv * 1.35 + vec2(uTime * 0.05, 0.0));
+      float c2 = fbm(cloudUv * 3.1 - vec2(uTime * 0.11, uTime * 0.07));
+      float cloud = smoothstep(0.30, 0.85, c1 * 0.62 + c2 * 0.45);
+
+      vec3 darkCloud = vec3(0.008, 0.014, 0.034);
+      vec3 rimLight = mix(vec3(0.04, 0.32, 0.55), vec3(0.55, 0.08, 0.36), smoothstep(-0.3, 0.4, sin(rd.x * 3.2)));
+      vec3 cloudCol = mix(darkCloud, rimLight * 0.62, (1.0 - cloud) * 0.55 + horiz * 0.38);
+
+      // Dramatic internal lightning illumination inside storm cells
+      float flashSpot = exp(-length(rd.xz - vec2(sin(uTime * 2.1) * 0.35, -0.82)) * 2.5);
+      cloudCol += vec3(0.32, 0.68, 1.05) * uLightning * (0.28 + 1.15 * flashSpot) * (0.3 + 0.7 * c2);
+      cloudCol += vec3(0.18, 0.52, 0.78) * uImpactFlash * 0.42;
+
+      col = mix(col, cloudCol, cloud * smoothstep(-0.02, 0.22, rd.y) * 0.90);
+    }
+
+    // Subtle distant backlit metropolis silhouette
+    float ang = atan(rd.x, -rd.z);
+    float cityBand = smoothstep(0.14, 0.01, rd.y) * smoothstep(-0.04, 0.02, rd.y);
+    float bId = floor(ang * 42.0);
+    float bH = 0.015 + 0.095 * hash12(vec2(bId, 3.1)) * (0.4 + 0.6 * step(0.35, hash12(vec2(bId, 9.7))));
+    float inTower = step(rd.y, bH) * step(-0.02, rd.y);
+    float winG = step(0.62, hash12(vec2(floor(ang * 200.0), floor(rd.y * 240.0))));
+    vec3 winCol = mix(vec3(0.08, 0.78, 1.0), vec3(0.95, 0.22, 0.68), hash12(vec2(bId, 17.3)));
+    vec3 distTower = vec3(0.008, 0.016, 0.042) + winCol * winG * 0.35 * smoothstep(0.0, bH, rd.y);
+    col = mix(col, distTower, inTower * cityBand * 0.75);
+
+    // Subtle localized electric-cyan atmospheric aura behind the colossal wave
+    float waveGlow = exp(-length(vec2(rd.x * 1.1, (rd.y - 0.14) * 2.4)) * 2.1);
+    col += vec3(0.03, 0.38, 0.62) * waveGlow * (0.42 + 0.35 * uImpactFlash + 0.22 * uLightning);
+
+    // Crisp dark-sky storm rain streaks
+    vec2 rUv = vec2(vUv.x * 64.0 + vUv.y * 9.0, vUv.y * 10.0 + uTime * 11.5);
+    float rCell = hash12(vec2(floor(rUv.x), floor(rUv.y)));
+    float streak = smoothstep(0.955, 1.0, rCell) * smoothstep(0.36, 0.0, abs(fract(rUv.x) - 0.5));
+    col += vec3(0.32, 0.72, 0.98) * streak * 0.22;
+
+    fragColor = vec4(col, 1.0);
+  }`;
+
+  // ==================== 2. HIGH-CONTRAST 3D NEON GLASS SKYSCRAPERS ====================
+  const BLDG_VS = `#version 300 es
+  precision highp float;
+  layout(location = 0) in vec3 aPos;
+  layout(location = 1) in vec3 aNorm;
+  layout(location = 2) in vec2 aUv;
+  layout(location = 3) in vec4 iTransform; // x, yBase, z, width
+  layout(location = 4) in vec4 iDims;      // height, depth, seed, hitT
+  layout(location = 5) in vec4 iColor;     // r, g, b, accentStyle
+
+  uniform mat4 uVP;
+  uniform float uTime;
+
+  out vec3 vWorldPos;
+  out vec3 vNormal;
+  out vec2 vUv;
+  out vec4 vDims;
+  out vec4 vColor;
+  out float vHit;
+  out float vLocalY;
+
+  void main() {
+    float x = iTransform.x;
+    float yBase = iTransform.y;
+    float z = iTransform.z;
+    float bw = iTransform.w;
+    float bh = iDims.x;
+    float bd = iDims.y;
+    float seed = iDims.z;
+    float hitT = iDims.w;
+
+    float dtHit = uTime - hitT;
+    float hitImpulse = exp(-max(dtHit, 0.0) * 3.6) * step(0.0, dtHit);
+    float sway = sin(uTime * 34.0 + seed * 19.0) * hitImpulse * 0.45 * aPos.y;
+    float leanZ = hitImpulse * 0.62 * aPos.y;
+
+    vec3 local = vec3(aPos.x * bw + sway, aPos.y * bh, aPos.z * bd + leanZ);
+    vec3 world = vec3(x, yBase, z) + local;
+
+    vWorldPos = world;
+    vNormal = aNorm;
+    vUv = vec2((abs(aNorm.x) > 0.5 ? aPos.z * bd : aPos.x * bw), aPos.y * bh);
+    vDims = iDims;
+    vColor = iColor;
+    vHit = smoothstep(-0.06, 0.18, dtHit);
+    vLocalY = aPos.y * bh;
+
+    gl_Position = uVP * vec4(world, 1.0);
+  }`;
+
+  const BLDG_FS = GLSL_NOISE + `
+  in vec3 vWorldPos;
+  in vec3 vNormal;
+  in vec2 vUv;
+  in vec4 vDims;
+  in vec4 vColor;
+  in float vHit;
+  in float vLocalY;
+
+  out vec4 fragColor;
+
+  uniform float uTime;
+  uniform vec3 uCamPos;
+  uniform float uLightning;
+  uniform float uImpactFlash;
+  uniform float uFloodLevel;
+  uniform float uWaveZ;
+
+  void main() {
+    vec3 N = normalize(vNormal);
+    vec3 V = normalize(uCamPos - vWorldPos);
+    float seed = vDims.z;
+    float bh = vDims.x;
+    float hitT = vDims.w;
+    float dtHit = uTime - hitT;
+    vec3 neon = vColor.rgb;
+    float style = vColor.w;
+
+    // Deep glossy obsidian architectural glass — gives MAXIMUM contrast to neon windows & cyan wave!
+    vec3 baseCol = vec3(0.010, 0.018, 0.038);
+    float isRoof = step(0.7, N.y);
+
+    // Crisp curtain-wall glass mullions
+    vec2 cell = vec2(vUv.x * 0.62, vUv.y * 0.54);
+    vec2 fCell = fract(cell);
+    vec2 iCell = floor(cell);
+
+    float mullionX = smoothstep(0.08, 0.15, fCell.x) * smoothstep(0.08, 0.15, 1.0 - fCell.x);
+    float mullionY = smoothstep(0.12, 0.21, fCell.y) * smoothstep(0.12, 0.21, 1.0 - fCell.y);
+    float paneMask = mullionX * mullionY * (1.0 - isRoof);
+
+    // High-contrast sparse cyberpunk lit office windows (so dark glass pillars read crisply!)
+    float floorLit = step(0.32, hash12(vec2(iCell.y + seed * 31.0, seed * 7.0)));
+    float roomRand = hash12(iCell + vec2(seed * 17.0, seed * 53.0));
+    float roomLit = step(0.46, roomRand) * floorLit;
+
+    // Shattered dark glass voids where tsunami blasts into lower/mid floors!
+    float shatterHeight = 20.0 + 13.0 * hash12(vec2(iCell.x, seed));
+    float inShatterZone = smoothstep(shatterHeight + 3.0, shatterHeight - 5.0, vWorldPos.y) * vHit;
+    float brokenPane = step(0.32, hash12(iCell * 1.3 + seed * 11.0)) * inShatterZone;
+
+    // Short-circuit power flicker on struck towers
+    float flicker = 1.0;
+    if (dtHit > -0.05 && dtHit < 2.2 && inShatterZone > 0.1) {
+      float fSeed = hash12(vec2(iCell.y, floor(uTime * 22.0) + seed));
+      flicker = mix(1.0, step(0.42, fSeed) * 1.7, smoothstep(2.2, 0.0, dtHit));
+    }
+
+    // Vivid saturated cyberpunk window tints: warm amber, hot magenta, electric cyan
+    vec3 warmWin = vec3(1.25, 0.68, 0.18);
+    vec3 cyanWin = vec3(0.06, 0.92, 1.25);
+    vec3 winTint = mix(warmWin, neon * 1.35, step(0.45, hash12(iCell + vec2(4.2, seed * 9.0))));
+    winTint = mix(winTint, cyanWin, step(0.82, roomRand));
+
+    float paneGrad = 0.45 + 0.75 * smoothstep(0.1, 0.88, fCell.y);
+    vec3 windowEmit = winTint * roomLit * paneMask * paneGrad * (1.0 - brokenPane * 0.92) * flicker * 0.95;
+
+    // Razor-sharp vertical corner & crown NEON LED architectural strips! (using LOCAL height so penthouses stay sleek!)
+    float faceHalfW = (abs(N.x) > 0.5 ? vDims.y : vDims.x) * 0.5;
+    float edgeStrip = smoothstep(0.55, 0.14, abs(abs(vUv.x) - faceHalfW * 0.44));
+    float bandY = smoothstep(0.955, 0.992, fract(vWorldPos.y * 0.055 + seed));
+    float crownBand = smoothstep(bh - 1.15, bh - 0.15, vLocalY) * (1.0 - isRoof);
+    vec3 trimEmit = neon * (crownBand * 1.9 + bandY * 0.68 + edgeStrip * 0.36 * step(0.45, style)) * (1.0 - brokenPane * 0.75) * flicker;
+
+    // Glowing holographic cyberpunk billboard bands on select main towers (skip tiny antennas/penthouses!)
+    float billBand = smoothstep(0.0, 0.4, vLocalY - (bh * 0.46)) * smoothstep(5.4, 4.8, vLocalY - (bh * 0.46)) * step(15.0, bh);
+    float hasBill = step(0.54, hash12(vec2(seed * 19.0, 2.7))) * (1.0 - isRoof) * step(0.4, abs(N.x) + abs(N.z));
+    float scanLine = 0.65 + 0.35 * sin(vWorldPos.y * 10.0 - uTime * 11.0);
+    float holoTex = smoothstep(0.32, 0.78, fbm(vec2(vUv.x * 0.48 + uTime * 0.7, vWorldPos.y * 0.40)));
+    vec3 holoCol = mix(neon * 1.15, vec3(0.08, 0.95, 1.25), holoTex) * 1.28 * scanLine * (1.0 - brokenPane * 0.88);
+    vec3 billboardEmit = holoCol * billBand * hasBill * flicker;
+
+    // Electric short-circuit sparks on struck glass facades right at t=1.8s!
+    float surgeArc = 0.0;
+    if (dtHit > -0.02 && dtHit < 1.2) {
+      float arcNoise = vnoise(vec2(vUv.x * 1.5, vWorldPos.y * 0.75 - uTime * 16.0));
+      float sparkCell = step(0.86, hash12(iCell + floor(uTime * 20.0)));
+      surgeArc = sparkCell * smoothstep(0.55, 0.9, arcNoise) * inShatterZone * exp(-max(dtHit, 0.0) * 2.5) * 3.4;
+    }
+
+    // Sleek dark-glass Fresnel specular reflection of the glowing tsunami & neon street!
+    float fres = pow(1.0 - max(dot(N, V), 0.0), 3.6);
+    vec3 R = reflect(-V, N);
+    float waveProximity = exp(-abs(vWorldPos.z - uWaveZ) * 0.025);
+    vec3 skyRefl = mix(vec3(0.02, 0.08, 0.18), vec3(0.06, 0.62, 0.88), smoothstep(-0.2, 0.45, -R.z) * (0.35 + 0.65 * waveProximity));
+    skyRefl += vec3(0.68, 0.10, 0.45) * 0.22 * smoothstep(-0.2, 0.6, R.x);
+    skyRefl += vec3(0.45, 0.72, 1.05) * (uLightning * 0.42 + uImpactFlash * 0.22);
+
+    float rainG = smoothstep(0.84, 0.99, vnoise(vec2(vUv.x * 4.2, vWorldPos.y * 0.25 + uTime * 7.8)));
+    vec3 glassSpec = skyRefl * (0.14 + 0.62 * fres + 0.16 * rainG) * (1.0 - brokenPane * 0.7);
+
+    // Subtle dark architectural ambient occlusion near bottom of canyon
+    float canyonAO = mix(0.68, 1.0, smoothstep(0.0, 18.0, vWorldPos.y));
+    vec3 roofCol = vec3(0.015, 0.028, 0.062) + neon * 0.28 * isRoof;
+    vec3 col = mix((baseCol + glassSpec + windowEmit + trimEmit + billboardEmit) * canyonAO, roofCol, isRoof);
+    col += mix(vec3(0.25, 0.95, 1.45), vec3(1.45, 0.75, 0.22), hash12(iCell + 5.1)) * surgeArc;
+
+    // Whitewater foam splash collar clinging around base of flooded towers
+    float splashH = uFloodLevel + 2.4 * fbm(vec2(vWorldPos.x * 0.25 + uTime * 1.4, vWorldPos.z * 0.25)) + (hitT < uTime ? 6.5 * exp(-max(dtHit, 0.0) * 0.8) : 0.0);
+    float foamCollar = smoothstep(splashH + 2.8, splashH - 0.5, vWorldPos.y) * smoothstep(1.5, 2.2, uTime);
+    float foamTex = smoothstep(0.38, 0.82, fbm(vec2(vUv.x * 0.55, vWorldPos.y * 0.45 - uTime * 3.2)));
+    col = mix(col, vec3(0.52, 0.86, 1.04) * (0.65 + 0.45 * foamTex), foamCollar * (0.48 + 0.45 * foamTex) * 0.80);
+
+    // Dark nocturnal distance mist (never washes out contrast!)
+    float dist = length(vWorldPos - uCamPos);
+    float fogAmt = 1.0 - exp(-dist * 0.0032);
+    vec3 fogCol = mix(vec3(0.010, 0.030, 0.075), vec3(0.025, 0.17, 0.31), 0.28 + 0.30 * waveProximity) + vec3(0.08, 0.20, 0.36) * (uLightning * 0.26 + uImpactFlash * 0.14);
+    col = mix(col, fogCol, clamp(fogAmt, 0.0, 0.72));
+
+    fragColor = vec4(col, 1.0);
+  }`;
+
+  // ==================== 3. MONUMENTAL HOLLOW-BARREL CURLING 3D TSUNAMI WALL ====================
+  const WAVE_VS = GLSL_NOISE + `
+  layout(location = 0) in vec2 aGrid; // u in [-1, 1], v in [0, 1] base -> breaking lip
+
+  uniform mat4 uVP;
+  uniform float uTime;
+  uniform float uWaveZ;
+  uniform float uWaveHeight;
+  uniform float uWaveCurl;
+  uniform float uWaveSpread;
+  uniform float uWaveSeed;
+
+  out vec3 vWorldPos;
+  out vec3 vNormal;
+  out vec2 vUv;
+  out float vHollow;
+
+  vec3 evalWave(vec2 uv) {
+    float u = uv.x;
+    float v = uv.y;
+
+    float x = u * uWaveSpread;
+    float arcZ = -u * u * 18.0;
+
+    float tShift = uTime * 2.1 + uWaveSeed * 7.0;
+    float n1 = fbm(vec2(u * 4.2 + uWaveSeed, v * 3.0 - tShift * 0.35));
+    float n2 = vnoise(vec2(u * 14.0 - uTime * 0.9, v * 9.5 - tShift * 0.9));
+
+    // Iconic towering hollow curling wave profile:
+    // v = 0.0..0.68: steep soaring concave wall rising high above skyscrapers
+    // v = 0.68..1.00: overhanging curling barrel lip pitching dramatically forward & down!
+    float crestPeak = sin(v * 1.92) * (1.0 + 0.12 * (n1 - 0.5));
+    float centerCrown = 1.0 + 0.26 * exp(-u * u * 1.85);
+    float y = max(-1.5, crestPeak * uWaveHeight * centerCrown);
+
+    // Concave hollow barrel wall curving forward into a dramatic breaking lip!
+    float hollowBack = -sin(v * 3.14159265) * 14.0;
+    float curlForward = pow(smoothstep(0.24, 1.0, v), 1.75) * uWaveCurl * (1.0 + 0.22 * (n1 - 0.5));
+    float lipHook = smoothstep(0.76, 1.0, v) * uWaveHeight * 0.32 * (0.75 + 0.5 * n2);
+    y -= lipHook;
+
+    // Dramatic vertical water ribs + jagged foaming crest fingers
+    float rib = sin(u * 42.0 + n1 * 5.2) * 0.95 * smoothstep(0.15, 0.92, v);
+    float z = uWaveZ + arcZ + hollowBack + curlForward + rib + (n2 - 0.5) * 4.2 * v;
+
+    return vec3(x, y, z);
+  }
+
+  void main() {
+    vec3 p = evalWave(aGrid);
+    vec3 px = evalWave(aGrid + vec2(0.014, 0.0));
+    vec3 py = evalWave(aGrid + vec2(0.0, 0.014));
+    vec3 n = normalize(cross(px - p, py - p));
+    if (n.z < -0.6) n = -n;
+
+    vWorldPos = p;
+    vNormal = n;
+    vUv = aGrid;
+    // Concave shadowed hollow inside the wave curl (gives UNMISTAKABLE 3D wave depth!)
+    vHollow = sin(clamp(aGrid.y, 0.0, 1.0) * 3.14159265);
+
+    gl_Position = uVP * vec4(p, 1.0);
+  }`;
+
+  const WAVE_FS = GLSL_NOISE + `
+  in vec3 vWorldPos;
+  in vec3 vNormal;
+  in vec2 vUv;
+  in float vHollow;
+
+  out vec4 fragColor;
+
+  uniform float uTime;
+  uniform vec3 uCamPos;
+  uniform float uLightning;
+  uniform float uImpactFlash;
+  uniform float uAlphaScale;
+
+  void main() {
+    vec3 N = normalize(vNormal);
+    vec3 V = normalize(uCamPos - vWorldPos);
+
+    // Rich animated ocean striations racing up the steep concave wave face!
+    vec2 flowUv = vec2(vUv.x * 18.0, vUv.y * 11.0 - uTime * 2.2);
+    float f1 = fbm(flowUv);
+    float f2 = fbm(flowUv * 2.6 + vec2(f1 * 1.5, -uTime * 1.8));
+    float streak = fbm(vec2(vUv.x * 38.0 + f1 * 2.4, vUv.y * 5.2 - uTime * 3.1));
+
+    vec3 dN = normalize(N + vec3((f2 - 0.5) * 0.52, (streak - 0.5) * 0.42, (f1 - 0.5) * 0.28));
+    float fres = pow(1.0 - max(dot(dN, V), 0.0), 3.2);
+
+    // High-contrast realistic deep abyssal ocean -> glowing translucent emerald/turquoise barrel -> crisp white lip!
+    vec3 deepAbyss = vec3(0.006, 0.032, 0.095);
+    vec3 oceanTeal = vec3(0.008, 0.24, 0.44);
+    vec3 sssGlow   = vec3(0.03, 0.88, 1.12);
+
+    // Dramatic dark shaded trough in lower concave wall so upper backlit turquoise glow pops!
+    float shadeCavity = mix(0.45, 1.15, smoothstep(0.08, 0.78, vUv.y));
+    vec3 col = mix(deepAbyss, oceanTeal, smoothstep(0.05, 0.62, vUv.y)) * shadeCavity;
+
+    // Translucent cyan-emerald subsurface scattering glowing through the thin upper curving barrel!
+    float sssBand = smoothstep(0.32, 0.78, vUv.y) * (1.0 - smoothstep(0.84, 1.0, vUv.y)) * (0.55 + 0.55 * f1);
+    col += sssGlow * sssBand * (0.85 + 0.35 * uImpactFlash + 0.30 * uLightning);
+
+    // Subtle bioluminescent glowing current ribbons inside the dark water wall
+    float bioVein = smoothstep(0.58, 0.90, f2) * smoothstep(0.15, 0.85, vUv.y);
+    col += vec3(0.02, 0.95, 1.25) * bioVein * 0.38;
+
+    // Vivid cyberpunk neon city reflections (magenta & gold) rippling across the glossy wet curved barrel!
+    vec3 R = reflect(-V, dN);
+    float specWave = pow(max(dot(dN, normalize(vec3(0.12, 0.68, 0.72))), 0.0), 36.0);
+    vec3 neonRefl = mix(vec3(0.95, 0.12, 0.62), vec3(0.98, 0.58, 0.12), smoothstep(-0.3, 0.4, sin(vWorldPos.x * 0.15 + R.x * 2.2)));
+    neonRefl = mix(neonRefl, vec3(0.08, 0.85, 1.15), 0.45);
+    col += neonRefl * fres * 0.65;
+    col += vec3(0.75, 0.95, 1.25) * specWave * (0.68 + uLightning * 0.75 + uImpactFlash * 0.65);
+
+    // RAZOR-SHARP ORGANIC CHURNING WHITEWATER BREAKING FOAM CREST & LACEY VEINS!
+    float fineFroth = fbm(vec2(vUv.x * 46.0 + f1 * 3.0, vUv.y * 24.0 - uTime * 4.5));
+    float foamLace = smoothstep(0.42, 0.82, streak * 0.72 + f2 * 0.48);
+    float crestNoise = (f2 - 0.5) * 0.32 + (fineFroth - 0.5) * 0.24;
+    float crestLip = smoothstep(0.68, 0.92, vUv.y + crestNoise) * (0.65 + 0.55 * fineFroth);
+    float lipShadow = 1.0 - 0.48 * smoothstep(0.56, 0.76, vUv.y) * (1.0 - smoothstep(0.76, 0.92, vUv.y));
+    float baseChurn = smoothstep(0.18, 0.0, vUv.y) * smoothstep(0.35, 0.78, f2);
+    float totalFoam = clamp(crestLip * 1.15 + foamLace * smoothstep(0.26, 0.84, vUv.y) * 0.58 + baseChurn * 0.68, 0.0, 1.0);
+
+    vec3 foamShadow = vec3(0.16, 0.56, 0.76);
+    vec3 foamBright = vec3(0.84, 1.06, 1.22) * (0.82 + 0.35 * fineFroth + 0.28 * uImpactFlash + 0.25 * uLightning);
+    vec3 foamCol = mix(foamShadow, foamBright, smoothstep(0.28, 0.82, fineFroth * 0.7 + vUv.y * 0.5));
+    col = mix(col * lipShadow, foamCol, totalFoam * 0.92);
+
+    // Organic jagged serrated foam-edge cutout at the extreme breaking lip (vUv.y > 0.90) so it never looks like a straight polygon edge!
+    float jaggedTip = smoothstep(1.0, 0.84, vUv.y + (fineFroth - 0.5) * 0.18);
+    float dist = length(vWorldPos - uCamPos);
+    float fogAmt = 1.0 - exp(-dist * 0.0024);
+    vec3 fogCol = vec3(0.015, 0.075, 0.165);
+    col = mix(col, fogCol, clamp(fogAmt, 0.0, 0.45));
+
+    float edgeFade = smoothstep(1.0, 0.85, abs(vUv.x));
+    float alpha = clamp((0.94 + totalFoam * 0.06) * edgeFade * jaggedTip * uAlphaScale, 0.0, 1.0);
+    fragColor = vec4(col, alpha);
+  }`;
+
+  // ==================== 4. DARK GLOSSY FLOODED NEON CANYON WATER ====================
+  const WATER_VS = GLSL_NOISE + `
+  layout(location = 0) in vec2 aGrid;
+
+  uniform mat4 uVP;
+  uniform float uTime;
+  uniform float uFloodLevel;
+  uniform float uSurgeStrength;
+  uniform float uImpactWaveZ;
+
+  out vec3 vWorldPos;
+  out vec3 vNormal;
+  out float vFoam;
+
+  vec3 evalSurface(vec2 g) {
+    float x = g.x * 120.0;
+    float z = mix(46.0, -175.0, g.y);
+
+    float t = uTime;
+    float w1 = sin(z * 0.17 - t * 4.8 + sin(x * 0.09) * 1.4) * 1.45;
+    float w2 = sin(z * 0.36 - t * 6.9 + x * 0.22) * 0.65;
+    float w3 = cos(x * 0.28 + z * 0.20 - t * 5.2) * 0.52;
+    float turb = (fbm(vec2(x * 0.06, z * 0.05 - t * 1.5)) - 0.5) * 3.6;
+
+    float boreDist = z - uImpactWaveZ;
+    float boreH = exp(-boreDist * boreDist * 0.0024) * 6.2 * uSurgeStrength;
+    float behindBore = smoothstep(16.0, -24.0, boreDist) * 2.8 * uSurgeStrength;
+    float swell2 = smoothstep(7.2, 11.0, t) * (2.6 + 2.0 * sin(z * 0.08 - t * 2.5));
+
+    float amp = 0.16 + 0.98 * uSurgeStrength;
+    float y = uFloodLevel + (w1 + w2 + w3 + turb) * amp + boreH + behindBore + swell2;
+    return vec3(x, y, z);
+  }
+
+  void main() {
+    vec3 p = evalSurface(aGrid);
+    vec3 px = evalSurface(aGrid + vec2(0.012, 0.0));
+    vec3 pz = evalSurface(aGrid + vec2(0.0, 0.012));
+    vec3 n = normalize(cross(pz - p, px - p));
+    if (n.y < 0.0) n = -n;
+
+    vWorldPos = p;
+    vNormal = n;
+    float boreProx = exp(-pow(p.z - uImpactWaveZ, 2.0) * 0.0032) * uSurgeStrength;
+    float wallWake = exp(-pow(abs(p.x) - 21.0, 2.0) * 0.025) * (0.25 + 0.75 * uSurgeStrength);
+    vFoam = clamp((p.y - uFloodLevel) * 0.12 + boreProx * 1.2 + wallWake * 0.55, 0.0, 1.5);
+
+    gl_Position = uVP * vec4(p, 1.0);
+  }`;
+
+  const WATER_FS = GLSL_NOISE + `
+  in vec3 vWorldPos;
+  in vec3 vNormal;
+  in float vFoam;
+
+  out vec4 fragColor;
+
+  uniform float uTime;
+  uniform vec3 uCamPos;
+  uniform float uLightning;
+  uniform float uImpactFlash;
+  uniform float uSurgeStrength;
+
+  void main() {
+    vec3 V = normalize(uCamPos - vWorldPos);
+
+    vec2 wp = vWorldPos.xz;
+    float r1 = fbm(wp * 0.24 + vec2(0.0, -uTime * 2.7));
+    float r2 = fbm(wp * 0.62 + vec2(r1 * 1.6, -uTime * 4.4));
+    vec3 N = normalize(vNormal + vec3((r2 - 0.5) * 0.36, 0.0, (r1 - 0.5) * 0.40));
+
+    float fres = pow(1.0 - max(dot(N, V), 0.0), 3.4);
+    vec3 R = reflect(-V, N);
+
+    // Rich dark obsidian wet asphalt / nocturnal floodwater base (Blade Runner contrast!)
+    vec3 col = mix(vec3(0.004, 0.010, 0.028), vec3(0.006, 0.055, 0.125), 0.22 + 0.52 * uSurgeStrength);
+    col += vec3(0.02, 0.42, 0.68) * smoothstep(0.56, 0.90, r2) * (0.14 + 0.38 * uSurgeStrength);
+
+    // Crisp, blazing cyberpunk neon skyscraper reflections streaking across the turbulent dark water!
+    float xBandL = exp(-pow(vWorldPos.x + 16.0 + R.x * 16.0, 2.0) * 0.0095);
+    float xBandR = exp(-pow(vWorldPos.x - 16.0 + R.x * 16.0, 2.0) * 0.0095);
+    float centerGlow = exp(-vWorldPos.x * vWorldPos.x * 0.0065);
+
+    float shimmer = 0.34 + 1.18 * pow(vnoise(vec2(vWorldPos.x * 0.72, vWorldPos.z * 0.30 - uTime * 4.0 + N.z * 7.0)), 2.5);
+    vec3 leftNeon  = mix(vec3(1.25, 0.08, 0.70), vec3(0.05, 0.90, 1.25), smoothstep(-0.2, 0.6, sin(vWorldPos.z * 0.09 + 1.2)));
+    vec3 rightNeon = mix(vec3(1.25, 0.58, 0.08), vec3(0.98, 0.12, 0.74), smoothstep(-0.3, 0.5, cos(vWorldPos.z * 0.11)));
+    vec3 waveCyan  = vec3(0.04, 0.72, 1.02);
+
+    vec3 refl = leftNeon * xBandL * 1.05 + rightNeon * xBandR * 1.05 + waveCyan * centerGlow * 0.58;
+    refl += vec3(0.38, 0.68, 1.02) * (uLightning * 0.48 + uImpactFlash * 0.48);
+    col += refl * shimmer * (0.18 + 0.85 * fres);
+
+    // Glowing wet cyberpunk avenue lane markings visible right at t=0.0s before the wave hits!
+    float dryStreet = (1.0 - smoothstep(1.65, 2.7, uTime));
+    float centerLine = smoothstep(0.45, 0.08, abs(vWorldPos.x)) * step(0.42, fract(vWorldPos.z * 0.13));
+    float sideLine = smoothstep(0.40, 0.08, abs(abs(vWorldPos.x) - 11.5));
+    col += vec3(0.10, 0.88, 1.22) * (centerLine * 0.55 + sideLine * 0.72) * dryStreet;
+
+    // High-contrast foaming whitewater bore & skyscraper wakes
+    float foamNoise = smoothstep(0.48, 0.84, r1 * 0.55 + r2 * 0.65);
+    float foamMask = clamp(vFoam * foamNoise * 0.76 + smoothstep(0.95, 1.48, vFoam) * 0.52, 0.0, 1.0);
+    vec3 foamCol = vec3(0.68, 0.96, 1.16) + vec3(0.16, 0.38, 0.62) * uImpactFlash;
+    col = mix(col, foamCol, foamMask * 0.82);
+
+    // Midnight atmospheric perspective
+    float dist = length(vWorldPos - uCamPos);
+    float fogAmt = 1.0 - exp(-dist * 0.0034);
+    vec3 fogCol = vec3(0.015, 0.065, 0.145) + vec3(0.12, 0.30, 0.50) * (uLightning * 0.32 + uImpactFlash * 0.28);
+    col = mix(col, fogCol, clamp(fogAmt, 0.0, 0.75));
+
+    fragColor = vec4(col, 1.0);
+  }`;
+
+  // ==================== 5. 3D INSTANCED SHATTERING GLASS SHARDS ====================
+  const SHARD_VS = `#version 300 es
+  precision highp float;
+  layout(location = 0) in vec3 aPos;
+  layout(location = 1) in vec4 iOrigin;
+  layout(location = 2) in vec4 iVel;
+  layout(location = 3) in vec4 iSpin;
+
+  uniform mat4 uVP;
+  uniform float uTime;
+
+  out vec3 vNormal;
+  out vec3 vWorldPos;
+  out float vAlpha;
+  out float vColorMix;
+  out float vGlint;
+
+  mat3 rotXYZ(vec3 r) {
+    vec3 c = cos(r), s = sin(r);
+    mat3 rx = mat3(1,0,0, 0,c.x,-s.x, 0,s.x,c.x);
+    mat3 ry = mat3(c.y,0,s.y, 0,1,0, -s.y,0,c.y);
+    mat3 rz = mat3(c.z,-s.z,0, s.z,c.z,0, 0,0,1);
+    return rz * ry * rx;
+  }
+
+  void main() {
+    float dt = uTime - iOrigin.w;
+    if (dt < 0.0 || dt > 5.2) {
+      gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+      vAlpha = 0.0;
+      vNormal = vec3(0.0, 1.0, 0.0);
+      vWorldPos = vec3(0.0);
+      vColorMix = 0.0;
+      vGlint = 0.0;
+      return;
+    }
+
+    float drag = 1.0 - exp(-dt * 1.15);
+    vec3 pos = iOrigin.xyz + iVel.xyz * (drag * 0.92 + dt * 0.26) + vec3(0.0, -11.5 * dt * dt, 0.0);
+
+    mat3 R = rotXYZ(iSpin.xyz * (dt * 4.8 + 1.2));
+    vec3 local = R * (aPos * iVel.w);
+    vec3 world = pos + local;
+
+    vWorldPos = world;
+    vNormal = normalize(R * vec3(0.0, 0.0, 1.0));
+    vAlpha = smoothstep(0.0, 0.05, dt) * (1.0 - smoothstep(3.2, 5.1, dt)) * smoothstep(-4.0, 2.0, world.y);
+    vColorMix = iSpin.w;
+    vGlint = pow(abs(sin(dt * 15.0 + iSpin.x * 9.0)), 8.0);
+
+    gl_Position = uVP * vec4(world, 1.0);
+  }`;
+
+  const SHARD_FS = `#version 300 es
+  precision highp float;
+  in vec3 vNormal;
+  in vec3 vWorldPos;
+  in float vAlpha;
+  in float vColorMix;
+  in float vGlint;
+
+  out vec4 fragColor;
+  uniform vec3 uCamPos;
+
+  void main() {
+    if (vAlpha <= 0.01) discard;
+    vec3 V = normalize(uCamPos - vWorldPos);
+    float facing = abs(dot(normalize(vNormal), V));
+    float spec = pow(facing, 7.0);
+
+    vec3 cCyan = vec3(0.15, 0.95, 1.35);
+    vec3 cMag  = vec3(1.25, 0.16, 0.82);
+    vec3 cGold = vec3(1.30, 0.78, 0.22);
+    vec3 tint = mix(mix(cCyan, cMag, smoothstep(0.0, 0.55, vColorMix)), cGold, smoothstep(0.55, 1.0, vColorMix));
+
+    // Dark obsidian glass core + crisp blazing neon rim & sparkling specular glint!
+    vec3 col = mix(vec3(0.03, 0.08, 0.15), tint, 0.52 + 0.48 * spec) + vec3(1.4, 1.6, 1.8) * (vGlint * 1.15 + pow(facing, 20.0) * 1.35);
+    fragColor = vec4(col, vAlpha * 0.94);
+  }`;
+
+  // ==================== 6. CONTROLLED ALPHA SPRAY PLUMES + ADDITIVE SPARKS & RAIN ====================
+  const PARTICLE_VS = `#version 300 es
+  precision highp float;
+  layout(location = 0) in vec4 aOrigin; // x, y, z, spawnTime
+  layout(location = 1) in vec4 aVel;    // vx, vy, vz, life
+  layout(location = 2) in vec4 aStyle;  // size, type(0=spray,1=spark,2=crestMist,3=rain), seed, extra
+
+  uniform mat4 uVP;
+  uniform float uTime;
+  uniform float uWaveZ;
+  uniform float uWaveHeight;
+  uniform float uViewportH;
+  uniform float uPassMode; // 0 = alpha mist/spray (types 0,2), 1 = additive sparks/rain (types 1,3)
+
+  out float vType;
+  out float vAlpha;
+  out float vSeed;
+
+  void main() {
+    float pType = aStyle.y;
+    bool isAdditive = (pType > 0.5 && pType < 1.5) || (pType > 2.5);
+    if ((uPassMode < 0.5 && isAdditive) || (uPassMode > 0.5 && !isAdditive)) {
+      gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+      gl_PointSize = 0.0;
+      vType = pType;
+      vAlpha = 0.0;
+      vSeed = 0.0;
+      return;
+    }
+
+    float seed = aStyle.z;
+    float life = aVel.w;
+    vec3 pos = vec3(0.0);
+    float alpha = 0.0;
+    float size = aStyle.x;
+
+    if (pType < 0.5) {
+      // Type 0: Crisp alpha-blended ocean impact spray & foam plumes (ZERO whiteout!)
+      float dt = uTime - aOrigin.w;
+      if (dt >= 0.0 && dt <= life) {
+        float u = dt / life;
+        float drag = 1.0 - exp(-dt * 1.65);
+        pos = aOrigin.xyz + aVel.xyz * (drag * 0.86 + dt * 0.20) + vec3(0.0, -8.5 * dt * dt, 0.0);
+        alpha = smoothstep(0.0, 0.08, u) * (1.0 - smoothstep(0.38, 1.0, u)) * 0.42;
+        size = aStyle.x * (0.55 + 1.35 * u);
+      }
+    } else if (pType < 1.5) {
+      // Type 1: Blazing high-voltage transformer sparks (gold / electric cyan)
+      float dt = uTime - aOrigin.w;
+      if (dt >= 0.0 && dt <= life) {
+        float u = dt / life;
+        pos = aOrigin.xyz + aVel.xyz * dt + vec3(0.0, -15.0 * dt * dt, 0.0);
+        alpha = smoothstep(0.0, 0.03, u) * pow(1.0 - u, 1.35);
+        size = aStyle.x * (1.15 - 0.55 * u);
+      }
+    } else if (pType < 2.5) {
+      // Type 2: Blowing ocean mist & spray whipping forward off the curling tsunami lip!
+      float phase = fract(uTime / life + seed);
+      float spreadX = aOrigin.x;
+      float arcZ = -pow(spreadX / 96.0, 2.0) * 18.0;
+      float baseY = uWaveHeight * (0.74 + 0.24 * exp(-pow(spreadX / 58.0, 2.0))) + aOrigin.y;
+      pos = vec3(
+        spreadX + aVel.x * phase * 7.0,
+        baseY + aVel.y * phase * 8.0 - 8.5 * phase * phase,
+        uWaveZ + arcZ + 18.0 + aVel.z * phase * 15.0
+      );
+      alpha = sin(phase * 3.14159265) * 0.30 * smoothstep(4.0, 16.0, uWaveHeight);
+      size = aStyle.x * (0.55 + 1.15 * phase);
+    } else {
+      // Type 3: Foreground 3D storm rain streaks
+      float phase = fract(uTime * 1.48 + seed);
+      pos = vec3(
+        aOrigin.x + phase * 4.5,
+        mix(64.0, -4.0, phase),
+        aOrigin.z + phase * 5.0
+      );
+      alpha = sin(phase * 3.14159) * 0.36;
+      size = aStyle.x;
+    }
+
+    vec4 clip = uVP * vec4(pos, 1.0);
+    gl_Position = clip;
+    float dist = max(clip.w, 1.0);
+    gl_PointSize = clamp((size * uViewportH) / dist, 1.5, 68.0);
+
+    vType = pType;
+    vAlpha = alpha;
+    vSeed = seed;
+  }`;
+
+  const PARTICLE_FS = `#version 300 es
+  precision highp float;
+  in float vType;
+  in float vAlpha;
+  in float vSeed;
+
+  out vec4 fragColor;
+
+  void main() {
+    if (vAlpha <= 0.005) discard;
+    vec2 p = gl_PointCoord * 2.0 - 1.0;
+
+    if (vType > 2.5) {
+      vec2 rp = vec2(p.x * 3.2 - p.y * 0.45, p.y);
+      float d = length(rp);
+      float m = smoothstep(1.0, 0.05, d);
+      fragColor = vec4(vec3(0.45, 0.85, 1.15) * m, m * vAlpha);
+      return;
+    }
+
+    float r2 = dot(p, p);
+    if (r2 > 1.0) discard;
+    float soft = exp(-r2 * 3.2);
+
+    if (vType > 0.5 && vType < 1.5) {
+      float core = exp(-r2 * 10.0);
+      vec3 sparkCol = mix(vec3(1.65, 0.85, 0.18), vec3(0.22, 1.15, 1.65), step(0.45, vSeed));
+      fragColor = vec4(sparkCol * (soft * 0.7 + core * 2.1), soft * vAlpha);
+    } else {
+      // Shaded volumetric ocean spray plume: deep teal shadow bottom -> bright cyan-white backlit crest!
+      float puff = soft * (0.70 + 0.30 * sin(p.x * 5.2 + vSeed * 19.0) * cos(p.y * 5.2));
+      vec3 shadowSpray = vec3(0.06, 0.28, 0.44);
+      vec3 litSpray    = vec3(0.76, 1.02, 1.16);
+      vec3 sprayCol = mix(shadowSpray, litSpray, smoothstep(0.65, -0.55, p.y) * 0.75 + soft * 0.35);
+      fragColor = vec4(sprayCol, puff * vAlpha);
+    }
+  }`;
+
+  // ==================== 7. 3D ELECTRIC LIGHTNING ARCS ====================
+  const BOLT_VS = `#version 300 es
+  precision highp float;
+  layout(location = 0) in vec3 aPos;
+  layout(location = 1) in float aEdge;
+  layout(location = 2) in float aIntensity;
+  uniform mat4 uVP;
+  out float vEdge;
+  out float vIntensity;
+  void main() {
+    vEdge = aEdge;
+    vIntensity = aIntensity;
+    gl_Position = uVP * vec4(aPos, 1.0);
+  }`;
+
+  const BOLT_FS = `#version 300 es
+  precision highp float;
+  in float vEdge;
+  in float vIntensity;
+  out vec4 fragColor;
+  uniform vec3 uColor;
+  void main() {
+    float core = exp(-vEdge * vEdge * 12.0);
+    float halo = exp(-vEdge * vEdge * 2.5);
+    vec3 col = mix(uColor, vec3(1.6, 1.85, 2.2), core) * (halo * 0.7 + core * 1.85) * vIntensity;
+    fragColor = vec4(col, halo * vIntensity);
+  }`;
+
+  // ==================== 8. CONTROLLED CINEMA BLOOM + ACES FILMIC COMPOSITE ====================
+  const BRIGHT_FS = `#version 300 es
+  precision highp float;
+  in vec2 vUv;
+  out vec4 fragColor;
+  uniform sampler2D uTex;
+  void main() {
+    vec3 c = texture(uTex, vUv).rgb;
+    float lum = dot(c, vec3(0.2126, 0.7152, 0.0722));
+    // High threshold so ONLY neon signs, blazing windows, foam crests, lightning & sparks bloom!
+    float w = smoothstep(0.82, 1.65, lum);
+    fragColor = vec4(min(c, vec3(2.8)) * w, 1.0);
+  }`;
+
+  const BLUR_FS = `#version 300 es
+  precision highp float;
+  in vec2 vUv;
+  out vec4 fragColor;
+  uniform sampler2D uTex;
+  uniform vec2 uDir;
+  void main() {
+    vec3 sum = texture(uTex, vUv).rgb * 0.227027;
+    vec2 o1 = uDir * 1.384615;
+    vec2 o2 = uDir * 3.230769;
+    sum += (texture(uTex, vUv + o1).rgb + texture(uTex, vUv - o1).rgb) * 0.316216;
+    sum += (texture(uTex, vUv + o2).rgb + texture(uTex, vUv - o2).rgb) * 0.070270;
+    fragColor = vec4(sum, 1.0);
+  }`;
+
+  const COMPOSITE_FS = `#version 300 es
+  precision highp float;
+  in vec2 vUv;
+  out vec4 fragColor;
+  uniform sampler2D uScene;
+  uniform sampler2D uBloom;
+  uniform float uImpactPulse;
+  uniform float uTime;
+
+  vec3 aces(vec3 x) {
+    const float a = 2.51;
+    const float b = 0.03;
+    const float c = 2.43;
+    const float d = 0.59;
+    const float e = 0.14;
+    return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
+  }
+
+  void main() {
+    vec2 centered = vUv - 0.5;
+    float r = length(centered);
+
+    // Subtle radial chromatic aberration kick right on the 1.8s tsunami impact!
+    float ca = 0.0014 + 0.0072 * uImpactPulse;
+    vec2 off = centered * ca;
+    float cr = texture(uScene, vUv + off).r;
+    float cg = texture(uScene, vUv).g;
+    float cb = texture(uScene, vUv - off).b;
+    vec3 scene = vec3(cr, cg, cb);
+
+    vec3 bloom = texture(uBloom, vUv).rgb;
+    vec3 col = scene + bloom * (0.44 + 0.12 * uImpactPulse);
+
+    // Crisp IMAX dark-neon exposure & ACES tone mapping (deep obsidian blacks, blazing neon highlights!)
+    col *= 1.04;
+    col = aces(col);
+    col = max(col - vec3(0.012), vec3(0.0)) * 1.02;
+
+    // Gentle crisp S-curve & subtle edge vignette
+    col = mix(col, col * col * (3.0 - 2.0 * col), 0.22);
+    float vig = 1.0 - smoothstep(0.54, 1.18, r) * 0.28;
+    col *= vig;
+
+    // Subtle saturation boost so cyberpunk magenta/gold/cyan pop cleanly on phone screens
+    float luma = dot(col, vec3(0.299, 0.587, 0.114));
+    col = mix(vec3(luma), col, 1.16);
+
+    col = pow(max(col, vec3(0.0)), vec3(1.0 / 2.2));
+    fragColor = vec4(col, 1.0);
+  }`;
+
+  // ==================== BUILD PROGRAMS ====================
+  let progSky, progBldg, progWave, progWater, progShard, progPart, progBolt, progBright, progBlur, progComp;
+  try {
+    progSky = createProgram(FULLSCREEN_VS, SKY_FS);
+    progBldg = createProgram(BLDG_VS, BLDG_FS);
+    progWave = createProgram(WAVE_VS, WAVE_FS);
+    progWater = createProgram(WATER_VS, WATER_FS);
+    progShard = createProgram(SHARD_VS, SHARD_FS);
+    progPart = createProgram(PARTICLE_VS, PARTICLE_FS);
+    progBolt = createProgram(BOLT_VS, BOLT_FS);
+    progBright = createProgram(FULLSCREEN_VS, BRIGHT_FS);
+    progBlur = createProgram(FULLSCREEN_VS, BLUR_FS);
+    progComp = createProgram(FULLSCREEN_VS, COMPOSITE_FS);
+  } catch (err) {
+    window.__shaderStatus = String(err.message || err);
+    console.error(err);
+    return;
+  }
+
+  function createFBO(w, h, withDepth) {
+    const fbo = gl.createFramebuffer();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+    const tex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, texInternalFormat, w, h, 0, gl.RGBA, texType, null);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+    let rb = null;
+    if (withDepth) {
+      rb = gl.createRenderbuffer();
+      gl.bindRenderbuffer(gl.RENDERBUFFER, rb);
+      gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT24, w, h);
+      gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, rb);
+    }
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    return { fbo, tex, rb, w, h };
+  }
+
+  const W = canvas.width;
+  const H = canvas.height;
+  const BW = Math.max(128, Math.floor(W / 2));
+  const BH = Math.max(128, Math.floor(H / 2));
+  const sceneFbo = createFBO(W, H, true);
+  const bloomA = createFBO(BW, BH, false);
+  const bloomB = createFBO(BW, BH, false);
+
+  const emptyVao = gl.createVertexArray();
+
+  function buildUnitBox() {
+    return new Float32Array([
+      -0.5, 0, 0.5,  0,0,1, 0,0,   0.5, 0, 0.5,  0,0,1, 1,0,   0.5, 1, 0.5,  0,0,1, 1,1,
+      -0.5, 0, 0.5,  0,0,1, 0,0,   0.5, 1, 0.5,  0,0,1, 1,1,  -0.5, 1, 0.5,  0,0,1, 0,1,
+       0.5, 0,-0.5,  0,0,-1, 0,0, -0.5, 0,-0.5,  0,0,-1, 1,0, -0.5, 1,-0.5,  0,0,-1, 1,1,
+       0.5, 0,-0.5,  0,0,-1, 0,0, -0.5, 1,-0.5,  0,0,-1, 1,1,  0.5, 1,-0.5,  0,0,-1, 0,1,
+       0.5, 0, 0.5,  1,0,0, 0,0,   0.5, 0,-0.5,  1,0,0, 1,0,   0.5, 1,-0.5,  1,0,0, 1,1,
+       0.5, 0, 0.5,  1,0,0, 0,0,   0.5, 1,-0.5,  1,0,0, 1,1,   0.5, 1, 0.5,  1,0,0, 0,1,
+      -0.5, 0,-0.5, -1,0,0, 0,0,  -0.5, 0, 0.5, -1,0,0, 1,0,  -0.5, 1, 0.5, -1,0,0, 1,1,
+      -0.5, 0,-0.5, -1,0,0, 0,0,  -0.5, 1, 0.5, -1,0,0, 1,1,  -0.5, 1,-0.5, -1,0,0, 0,1,
+      -0.5, 1, 0.5,  0,1,0, 0,0,   0.5, 1, 0.5,  0,1,0, 1,0,   0.5, 1,-0.5,  0,1,0, 1,1,
+      -0.5, 1, 0.5,  0,1,0, 0,0,   0.5, 1,-0.5,  0,1,0, 1,1,  -0.5, 1,-0.5,  0,1,0, 0,1
+    ]);
+  }
+
+  // ==================== BUILD CYBERPUNK SKYSCRAPER CANYON ====================
+  const rng = mulberry32(303009);
+  const neonPalette = [
+    [1.30, 0.14, 0.76], // Hot Cyberpunk Magenta
+    [0.06, 0.96, 1.32], // Electric Cyan
+    [1.35, 0.68, 0.12], // Neon Amber Gold
+    [0.58, 0.24, 1.38], // Deep Ultraviolet
+    [0.10, 1.18, 0.84]  // Bioluminescent Mint
+  ];
+
+  const buildings = [];
+  function addBuilding(x, z, bw, bh, bd, colIdx, hitTOverride) {
+    const col = neonPalette[colIdx % neonPalette.length];
+    const waveSpeed = 30.0;
+    const hitT = (hitTOverride !== undefined) ? hitTOverride : clamp(1.80 + (z - (-42.0)) / waveSpeed, 1.55, 5.2);
+    const seed = rng() * 100.0;
+    const style = rng();
+    buildings.push({ x, yBase: -2.0, z, bw, bh, bd, seed, hitT, col, style });
+
+    if (bh > 22.0 && rng() > 0.28) {
+      const topH = bh * (0.20 + rng() * 0.22);
+      buildings.push({
+        x: x + (rng() - 0.5) * bw * 0.16,
+        yBase: bh - 2.4,
+        z: z + (rng() - 0.5) * bd * 0.16,
+        bw: bw * (0.50 + rng() * 0.18),
+        bh: topH,
+        bd: bd * (0.50 + rng() * 0.18),
+        seed: seed + 13.7,
+        hitT,
+        col,
+        style: 0.92
+      });
+      if (rng() > 0.35) {
+        buildings.push({
+          x,
+          yBase: bh + topH - 2.5,
+          z,
+          bw: 0.5,
+          bh: 5.5 + rng() * 8.5,
+          bd: 0.5,
+          seed: seed + 41.3,
+          hitT,
+          col,
+          style: 1.0
+        });
+      }
+    }
+  }
+
+  // Wide heroic canyon (x = ±19.5..±65) framing a MASSIVE unobstructed view of the colossal curling tsunami!
+  const heroImpactTowers = [];
+  for (let row = 0; row < 11; row++) {
+    const z = 14.0 - row * 10.6;
+    for (const side of [-1, 1]) {
+      const bw = 7.2 + rng() * 4.8;
+      const bd = 7.2 + rng() * 4.8;
+      // Shorter near impact zone so the 76m curling tsunami TOWERS monstrously above the skyline!
+      const bh = 18.0 + rng() * 20.0 + (row < 3 ? 6.0 : 0.0);
+      const x = side * (19.5 + bw * 0.5 + rng() * 2.5);
+      const colIdx = (row + (side > 0 ? 2 : 0)) % neonPalette.length;
+      addBuilding(x, z, bw, bh, bd, colIdx);
+      if (row >= 3 && row <= 6) {
+        heroImpactTowers.push({ x: x - side * bw * 0.45, z, bh, hitT: 1.78 + (z + 42.0) / 30.0 });
+      }
+
+      // Second deeper flank row for full metropolis skyline density
+      const bw2 = 9.0 + rng() * 6.5;
+      const bd2 = 9.0 + rng() * 6.0;
+      const bh2 = 24.0 + rng() * 26.0;
+      const x2 = side * (34.5 + bw2 * 0.5 + rng() * 14.0);
+      addBuilding(x2, z - 4.0 + (rng() - 0.5) * 4.0, bw2, bh2, bd2, (colIdx + 1) % neonPalette.length);
+    }
+  }
+
+  // Two sleek twin hero impact glass towers framing the center avenue (26–30m tall — dwarfed by the 76m tsunami wall behind them!)
+  addBuilding(-11.2, -43.0, 6.8, 28.0, 6.8, 0, 1.78);
+  addBuilding( 11.4, -45.0, 7.2, 31.0, 7.0, 2, 1.80);
+  heroImpactTowers.push(
+    { x: -11.2, z: -39.5, bh: 28.0, hitT: 1.78 },
+    { x:  11.4, z: -41.5, bh: 31.0, hitT: 1.80 },
+    { x:   0.0, z: -46.0, bh: 26.0, hitT: 1.78 }
+  );
+
+  // Upload skyscraper instanced VAO
+  const bldgVao = gl.createVertexArray();
+  gl.bindVertexArray(bldgVao);
+  const boxData = buildUnitBox();
+  const boxVbo = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, boxVbo);
+  gl.bufferData(gl.ARRAY_BUFFER, boxData, gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(0);
+  gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 32, 0);
+  gl.enableVertexAttribArray(1);
+  gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 32, 12);
+  gl.enableVertexAttribArray(2);
+  gl.vertexAttribPointer(2, 2, gl.FLOAT, false, 32, 24);
+
+  const bCount = buildings.length;
+  const iTrans = new Float32Array(bCount * 4);
+  const iDims = new Float32Array(bCount * 4);
+  const iCols = new Float32Array(bCount * 4);
+  for (let i = 0; i < bCount; i++) {
+    const b = buildings[i];
+    iTrans[i * 4 + 0] = b.x;
+    iTrans[i * 4 + 1] = b.yBase;
+    iTrans[i * 4 + 2] = b.z;
+    iTrans[i * 4 + 3] = b.bw;
+    iDims[i * 4 + 0] = b.bh;
+    iDims[i * 4 + 1] = b.bd;
+    iDims[i * 4 + 2] = b.seed;
+    iDims[i * 4 + 3] = b.hitT;
+    iCols[i * 4 + 0] = b.col[0];
+    iCols[i * 4 + 1] = b.col[1];
+    iCols[i * 4 + 2] = b.col[2];
+    iCols[i * 4 + 3] = b.style;
+  }
+
+  function addInstBuf(loc, data) {
+    const buf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+    gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(loc);
+    gl.vertexAttribPointer(loc, 4, gl.FLOAT, false, 0, 0);
+    gl.vertexAttribDivisor(loc, 1);
+  }
+  addInstBuf(3, iTrans);
+  addInstBuf(4, iDims);
+  addInstBuf(5, iCols);
+  gl.bindVertexArray(null);
+
+  function createGridMesh(nx, ny, xMin, xMax, yMin, yMax) {
+    const verts = new Float32Array((nx + 1) * (ny + 1) * 2);
+    let ptr = 0;
+    for (let j = 0; j <= ny; j++) {
+      const v = mix(yMin, yMax, j / ny);
+      for (let i = 0; i <= nx; i++) {
+        const u = mix(xMin, xMax, i / nx);
+        verts[ptr++] = u;
+        verts[ptr++] = v;
+      }
+    }
+    const indices = new Uint32Array(nx * ny * 6);
+    let ip = 0;
+    for (let j = 0; j < ny; j++) {
+      for (let i = 0; i < nx; i++) {
+        const a = j * (nx + 1) + i;
+        const b = a + 1;
+        const c = a + (nx + 1);
+        const d = c + 1;
+        indices[ip++] = a; indices[ip++] = b; indices[ip++] = c;
+        indices[ip++] = b; indices[ip++] = d; indices[ip++] = c;
+      }
+    }
+    const vao = gl.createVertexArray();
+    gl.bindVertexArray(vao);
+    const vbo = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+    gl.bufferData(gl.ARRAY_BUFFER, verts, gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+    const ebo = gl.createBuffer();
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ebo);
+    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, indices, gl.STATIC_DRAW);
+    gl.bindVertexArray(null);
+    return { vao, count: indices.length };
+  }
+
+  const waveMesh = createGridMesh(168, 60, -1.0, 1.0, 0.0, 1.0);
+  const waterMesh = createGridMesh(144, 112, -1.0, 1.0, 0.0, 1.0);
+
+  // ==================== 1,900 SHATTERING GLASS SHARDS ====================
+  const SHARD_COUNT = 1900;
+  const shardTri = new Float32Array([
+    -0.48, -0.32, 0.0,
+     0.58, -0.14, 0.0,
+    -0.08,  0.62, 0.0
+  ]);
+  const sOrigin = new Float32Array(SHARD_COUNT * 4);
+  const sVel = new Float32Array(SHARD_COUNT * 4);
+  const sSpin = new Float32Array(SHARD_COUNT * 4);
+
+  for (let i = 0; i < SHARD_COUNT; i++) {
+    const secondWave = i >= 1400;
+    const tower = heroImpactTowers[i % heroImpactTowers.length];
+    const ox = tower.x + (rng() - 0.5) * 14.0;
+    const oy = 4.0 + rng() * (tower.bh * 0.78);
+    const oz = tower.z + (rng() - 0.5) * 7.0;
+    const spawnT = secondWave
+      ? (8.05 + rng() * 1.1)
+      : (1.60 + (i < 950 ? rng() * 0.24 : rng() * 1.35));
+    sOrigin[i * 4 + 0] = ox;
+    sOrigin[i * 4 + 1] = oy;
+    sOrigin[i * 4 + 2] = oz;
+    sOrigin[i * 4 + 3] = spawnT;
+
+    const spreadAng = (rng() - 0.5) * 2.1;
+    const spd = 16.0 + rng() * 34.0;
+    sVel[i * 4 + 0] = Math.sin(spreadAng) * spd * 0.95;
+    sVel[i * 4 + 1] = 6.0 + rng() * 24.0;
+    sVel[i * 4 + 2] = Math.cos(spreadAng) * spd * 1.25 + 15.0;
+    sVel[i * 4 + 3] = 0.24 + rng() * 0.68;
+
+    sSpin[i * 4 + 0] = (rng() - 0.5) * 6.5;
+    sSpin[i * 4 + 1] = (rng() - 0.5) * 6.5;
+    sSpin[i * 4 + 2] = (rng() - 0.5) * 6.5;
+    sSpin[i * 4 + 3] = rng();
+  }
+
+  const shardVao = gl.createVertexArray();
+  gl.bindVertexArray(shardVao);
+  const sTriBuf = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, sTriBuf);
+  gl.bufferData(gl.ARRAY_BUFFER, shardTri, gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(0);
+  gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
+  addInstBuf(1, sOrigin);
+  addInstBuf(2, sVel);
+  addInstBuf(3, sSpin);
+  gl.bindVertexArray(null);
+
+  // ==================== 2,900 SPRAY PLUMES, SPARKS, CREST MIST & RAIN ====================
+  const PART_COUNT = 2900;
+  const pOrigin = new Float32Array(PART_COUNT * 4);
+  const pVel = new Float32Array(PART_COUNT * 4);
+  const pStyle = new Float32Array(PART_COUNT * 4);
+
+  for (let i = 0; i < PART_COUNT; i++) {
+    if (i < 1050) {
+      // Type 0: Alpha-blended explosive ocean spray plumes
+      const wave2 = i >= 740;
+      const ox = (rng() - 0.5) * 48.0;
+      const oz = wave2 ? (-38.0 - rng() * 36.0) : (-44.0 + (rng() - 0.5) * 22.0);
+      const oy = 3.0 + rng() * 20.0;
+      const spawnT = wave2 ? (7.95 + rng() * 1.35) : (1.62 + (i < 520 ? rng() * 0.24 : rng() * 1.55));
+      pOrigin[i * 4 + 0] = ox;
+      pOrigin[i * 4 + 1] = oy;
+      pOrigin[i * 4 + 2] = oz;
+      pOrigin[i * 4 + 3] = spawnT;
+      pVel[i * 4 + 0] = (rng() - 0.5) * 24.0 + ox * 0.22;
+      pVel[i * 4 + 1] = 15.0 + rng() * 32.0;
+      pVel[i * 4 + 2] = 14.0 + rng() * 32.0;
+      pVel[i * 4 + 3] = 1.45 + rng() * 1.65;
+      pStyle[i * 4 + 0] = 1.8 + rng() * 3.6;
+      pStyle[i * 4 + 1] = 0.0;
+      pStyle[i * 4 + 2] = rng();
+      pStyle[i * 4 + 3] = 0.0;
+    } else if (i < 1850) {
+      // Type 1: Blazing electrical transformer sparks bursting off struck skyscrapers
+      const tower = heroImpactTowers[i % heroImpactTowers.length];
+      pOrigin[i * 4 + 0] = tower.x + (rng() - 0.5) * 10.0;
+      pOrigin[i * 4 + 1] = 6.0 + rng() * 22.0;
+      pOrigin[i * 4 + 2] = tower.z + (rng() - 0.5) * 6.0;
+      pOrigin[i * 4 + 3] = (i < 1660 ? 1.64 + rng() * 0.48 : 8.12 + rng() * 0.65);
+      pVel[i * 4 + 0] = (rng() - 0.5) * 32.0;
+      pVel[i * 4 + 1] = 9.0 + rng() * 24.0;
+      pVel[i * 4 + 2] = 12.0 + rng() * 28.0;
+      pVel[i * 4 + 3] = 0.72 + rng() * 1.15;
+      pStyle[i * 4 + 0] = 0.52 + rng() * 1.05;
+      pStyle[i * 4 + 1] = 1.0;
+      pStyle[i * 4 + 2] = rng();
+      pStyle[i * 4 + 3] = 0.0;
+    } else if (i < 2400) {
+      // Type 2: Alpha-blended mist whipping off the curling tsunami lip
+      pOrigin[i * 4 + 0] = (rng() - 0.5) * 124.0;
+      pOrigin[i * 4 + 1] = (rng() - 0.5) * 6.0;
+      pOrigin[i * 4 + 2] = 0.0;
+      pOrigin[i * 4 + 3] = 0.0;
+      pVel[i * 4 + 0] = (rng() - 0.5) * 2.4;
+      pVel[i * 4 + 1] = 0.7 + rng() * 2.0;
+      pVel[i * 4 + 2] = 1.2 + rng() * 2.2;
+      pVel[i * 4 + 3] = 1.1 + rng() * 1.1;
+      pStyle[i * 4 + 0] = 2.0 + rng() * 3.8;
+      pStyle[i * 4 + 1] = 2.0;
+      pStyle[i * 4 + 2] = rng();
+      pStyle[i * 4 + 3] = 0.0;
+    } else {
+      // Type 3: Foreground 3D storm rain streaks
+      pOrigin[i * 4 + 0] = (rng() - 0.5) * 84.0;
+      pOrigin[i * 4 + 1] = 0.0;
+      pOrigin[i * 4 + 2] = 26.0 - rng() * 92.0;
+      pOrigin[i * 4 + 3] = 0.0;
+      pVel[i * 4 + 0] = 0.0;
+      pVel[i * 4 + 1] = 0.0;
+      pVel[i * 4 + 2] = 0.0;
+      pVel[i * 4 + 3] = 1.0;
+      pStyle[i * 4 + 0] = 0.75 + rng() * 1.1;
+      pStyle[i * 4 + 1] = 3.0;
+      pStyle[i * 4 + 2] = rng();
+      pStyle[i * 4 + 3] = 0.0;
+    }
+  }
+
+  const partVao = gl.createVertexArray();
+  gl.bindVertexArray(partVao);
+  function addPartBuf(loc, data) {
+    const buf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+    gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(loc);
+    gl.vertexAttribPointer(loc, 4, gl.FLOAT, false, 0, 0);
+  }
+  addPartBuf(0, pOrigin);
+  addPartBuf(1, pVel);
+  addPartBuf(2, pStyle);
+  gl.bindVertexArray(null);
+
+  // ==================== DYNAMIC 3D LIGHTNING BOLTS ====================
+  const MAX_BOLT_VERTS = 1200;
+  const boltData = new Float32Array(MAX_BOLT_VERTS * 5);
+  const boltVao = gl.createVertexArray();
+  gl.bindVertexArray(boltVao);
+  const boltVbo = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, boltVbo);
+  gl.bufferData(gl.ARRAY_BUFFER, boltData.byteLength, gl.DYNAMIC_DRAW);
+  gl.enableVertexAttribArray(0);
+  gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 20, 0);
+  gl.enableVertexAttribArray(1);
+  gl.vertexAttribPointer(1, 1, gl.FLOAT, false, 20, 12);
+  gl.enableVertexAttribArray(2);
+  gl.vertexAttribPointer(2, 1, gl.FLOAT, false, 20, 16);
+  gl.bindVertexArray(null);
+
+  function buildLightningBolts(t, camRight) {
+    const events = [
+      { t0: -0.05, dur: 0.34, a: [-18, 115, -92], b: [-11, 28, -43], seed: 11, w: 1.4, c: 0 },
+      { t0: 0.92,  dur: 0.26, a: [24, 115, -96],  b: [11, 31, -45],  seed: 23, w: 1.3, c: 0 },
+      { t0: 1.77,  dur: 0.44, a: [-14, 110, -64], b: [-11, 20, -42], seed: 37, w: 2.0, c: 0 },
+      { t0: 1.79,  dur: 0.48, a: [16, 102, -60],  b: [11, 24, -44],  seed: 49, w: 1.9, c: 1 },
+      { t0: 1.84,  dur: 0.36, a: [-11, 24, -40],  b: [12, 18, -42],  seed: 61, w: 1.2, c: 1 },
+      { t0: 2.38,  dur: 0.32, a: [20, 30, -24],   b: [-19, 22, -26], seed: 73, w: 1.3, c: 0 },
+      { t0: 4.35,  dur: 0.30, a: [-24, 102, -74], b: [-19, 28, -50], seed: 89, w: 1.5, c: 0 },
+      { t0: 6.15,  dur: 0.28, a: [26, 98, -68],   b: [19, 26, -44],  seed: 97, w: 1.4, c: 1 },
+      { t0: 8.15,  dur: 0.46, a: [-8, 118, -94],  b: [8, 42, -60],   seed: 113,w: 2.0, c: 0 },
+      { t0: 9.45,  dur: 0.38, a: [24, 115, -88],  b: [14, 34, -52],  seed: 127,w: 1.7, c: 0 }
+    ];
+
+    const draws = [];
+    let vCount = 0;
+
+    function pushSegment(p0, p1, w, inten) {
+      if (vCount + 6 > MAX_BOLT_VERTS) return;
+      const rx = camRight[0] * w, ry = camRight[1] * w, rz = camRight[2] * w;
+      const pts = [
+        [p0[0] - rx, p0[1] - ry, p0[2] - rz, -1, inten],
+        [p0[0] + rx, p0[1] + ry, p0[2] + rz,  1, inten],
+        [p1[0] + rx, p1[1] + ry, p1[2] + rz,  1, inten],
+        [p0[0] - rx, p0[1] - ry, p0[2] - rz, -1, inten],
+        [p1[0] + rx, p1[1] + ry, p1[2] + rz,  1, inten],
+        [p1[0] - rx, p1[1] - ry, p1[2] - rz, -1, inten]
+      ];
+      for (let i = 0; i < 6; i++) {
+        const base = vCount * 5;
+        boltData[base + 0] = pts[i][0];
+        boltData[base + 1] = pts[i][1];
+        boltData[base + 2] = pts[i][2];
+        boltData[base + 3] = pts[i][3];
+        boltData[base + 4] = pts[i][4];
+        vCount++;
+      }
+    }
+
+    let totalLightning = 0;
+    for (const ev of events) {
+      const dt = t - ev.t0;
+      if (dt < 0 || dt > ev.dur) continue;
+      const env = smoothstep(0.0, 0.03, dt) * Math.pow(1.0 - dt / ev.dur, 1.35);
+      const pulse = 0.65 + 0.35 * Math.sin(dt * 75.0);
+      const inten = env * pulse;
+      totalLightning = Math.max(totalLightning, inten);
+
+      const startV = vCount;
+      const brng = mulberry32(ev.seed * 997 + Math.floor(t * 16));
+      const segs = 14;
+      let prev = ev.a.slice();
+      for (let s = 1; s <= segs; s++) {
+        const u = s / segs;
+        const j = Math.sin(u * Math.PI) * 5.6;
+        const next = [
+          mix(ev.a[0], ev.b[0], u) + (brng() - 0.5) * j,
+          mix(ev.a[1], ev.b[1], u) + (brng() - 0.5) * j * 0.4,
+          mix(ev.a[2], ev.b[2], u) + (brng() - 0.5) * j * 0.7
+        ];
+        pushSegment(prev, next, ev.w * (1.0 - 0.35 * u), inten * 1.3);
+
+        if (s > 3 && s < 11 && brng() > 0.62) {
+          const bEnd = [
+            next[0] + (brng() - 0.5) * 14.0,
+            next[1] - 6.0 - brng() * 10.0,
+            next[2] + (brng() - 0.5) * 10.0
+          ];
+          pushSegment(next, bEnd, ev.w * 0.42, inten * 0.80);
+        }
+        prev = next;
+      }
+      draws.push({ first: startV, count: vCount - startV, c: ev.c });
+    }
+    return { draws, vCount, totalLightning };
+  }
+
+  // ==================== UNIFORM LOCATIONS ====================
+  const U = (p, name) => gl.getUniformLocation(p, name);
+  const uSky = {
+    time: U(progSky, 'uTime'), lightning: U(progSky, 'uLightning'), impactFlash: U(progSky, 'uImpactFlash'),
+    camPos: U(progSky, 'uCamPos'), camRight: U(progSky, 'uCamRight'), camUp: U(progSky, 'uCamUp'),
+    camFwd: U(progSky, 'uCamFwd'), aspect: U(progSky, 'uAspect'), tanHalfFov: U(progSky, 'uTanHalfFov')
+  };
+  const uBldg = {
+    vp: U(progBldg, 'uVP'), time: U(progBldg, 'uTime'), camPos: U(progBldg, 'uCamPos'),
+    lightning: U(progBldg, 'uLightning'), impactFlash: U(progBldg, 'uImpactFlash'),
+    floodLevel: U(progBldg, 'uFloodLevel'), waveZ: U(progBldg, 'uWaveZ')
+  };
+  const uWave = {
+    vp: U(progWave, 'uVP'), time: U(progWave, 'uTime'), waveZ: U(progWave, 'uWaveZ'),
+    waveHeight: U(progWave, 'uWaveHeight'), waveCurl: U(progWave, 'uWaveCurl'),
+    waveSpread: U(progWave, 'uWaveSpread'), waveSeed: U(progWave, 'uWaveSeed'),
+    camPos: U(progWave, 'uCamPos'), lightning: U(progWave, 'uLightning'),
+    impactFlash: U(progWave, 'uImpactFlash'), alphaScale: U(progWave, 'uAlphaScale')
+  };
+  const uWater = {
+    vp: U(progWater, 'uVP'), time: U(progWater, 'uTime'), floodLevel: U(progWater, 'uFloodLevel'),
+    surgeStrength: U(progWater, 'uSurgeStrength'), impactWaveZ: U(progWater, 'uImpactWaveZ'),
+    camPos: U(progWater, 'uCamPos'), lightning: U(progWater, 'uLightning'),
+    impactFlash: U(progWater, 'uImpactFlash')
+  };
+  const uShard = { vp: U(progShard, 'uVP'), time: U(progShard, 'uTime'), camPos: U(progShard, 'uCamPos') };
+  const uPart = {
+    vp: U(progPart, 'uVP'), time: U(progPart, 'uTime'), waveZ: U(progPart, 'uWaveZ'),
+    waveHeight: U(progPart, 'uWaveHeight'), viewportH: U(progPart, 'uViewportH'),
+    passMode: U(progPart, 'uPassMode')
+  };
+  const uBolt = { vp: U(progBolt, 'uVP'), color: U(progBolt, 'uColor') };
+  const uBright = { tex: U(progBright, 'uTex') };
+  const uBlur = { tex: U(progBlur, 'uTex'), dir: U(progBlur, 'uDir') };
+  const uComp = { scene: U(progComp, 'uScene'), bloom: U(progComp, 'uBloom'), impactPulse: U(progComp, 'uImpactPulse'), time: U(progComp, 'uTime') };
+
+  // ==================== CINEMA CAMERA CHOREOGRAPHY ====================
+  function computeCamera(t) {
+    let ex, ey, ez, tx, ty, tz, roll;
+
+    if (t < 1.8) {
+      const u = t / 1.8;
+      ex = mix(-3.6, 2.4, smoothstep(0.0, 1.0, u));
+      ey = mix(8.5, 13.5, u * u);
+      ez = mix(24.0, 12.0, smoothstep(0.0, 1.0, u));
+      tx = mix(0.4, -0.8, u);
+      ty = mix(28.0, 26.0, u);
+      tz = -62.0;
+      roll = mix(-0.04, 0.045, u);
+    } else if (t < 7.5) {
+      const u = (t - 1.8) / 5.7;
+      const whip = Math.sin(smoothstep(0.0, 0.35, u) * Math.PI);
+      ex = mix(2.4, -8.5, smoothstep(0.0, 0.42, u)) + Math.sin(u * 4.0) * 6.5 + whip * 7.5;
+      ey = mix(13.5, 25.0, smoothstep(0.0, 0.35, u)) + Math.sin(u * 3.1) * 2.8;
+      ez = mix(12.0, 23.0, smoothstep(0.0, 0.5, u)) - smoothstep(0.5, 1.0, u) * 7.0;
+      tx = mix(-0.8, 2.2, u);
+      ty = mix(22.0, 14.0, smoothstep(0.0, 0.65, u)) + smoothstep(0.74, 1.0, u) * 16.0;
+      tz = -56.0;
+      roll = Math.sin(u * 4.8) * 0.068;
+    } else {
+      const u = clamp((t - 7.5) / 4.5, 0.0, 1.0);
+      const su = smoothstep(0.0, 1.0, u);
+      ex = mix(-2.0, 13.0, su) * Math.cos(su * 0.45);
+      ey = mix(24.0, 44.0, su);
+      ez = mix(16.0, 41.0, su);
+      tx = mix(1.5, 0.0, su);
+      ty = mix(30.0, 26.0, su);
+      tz = mix(-62.0, -52.0, su);
+      roll = mix(0.045, -0.032, su);
+    }
+
+    const d1 = t - 1.78;
+    const shake1 = (d1 > 0 && d1 < 1.35) ? Math.exp(-d1 * 3.8) * 2.1 : 0.0;
+    const d2 = t - 8.12;
+    const shake2 = (d2 > 0 && d2 < 1.1) ? Math.exp(-d2 * 4.2) * 1.1 : 0.0;
+    const sh = shake1 + shake2;
+    if (sh > 0.001) {
+      ex += Math.sin(t * 73.0) * sh * 0.85;
+      ey += Math.cos(t * 61.0) * sh * 0.72;
+      roll += Math.sin(t * 49.0) * sh * 0.040;
+    }
+
+    const eye = [ex, ey, ez];
+    const target = [tx, ty, tz];
+    const up = [Math.sin(roll), Math.cos(roll), 0];
+
+    let fx = target[0] - eye[0], fy = target[1] - eye[1], fz = target[2] - eye[2];
+    let fl = Math.hypot(fx, fy, fz) || 1;
+    fx /= fl; fy /= fl; fz /= fl;
+    let rx = fy * up[2] - fz * up[1], ry = fz * up[0] - fx * up[2], rz = fx * up[1] - fy * up[0];
+    let rl = Math.hypot(rx, ry, rz) || 1;
+    rx /= rl; ry /= rl; rz /= rl;
+    const ux = ry * fz - rz * fy, uy = rz * fx - rx * fz, uz = rx * fy - ry * fx;
+
+    const fovDeg = 55.0 + shake1 * 3.0 + smoothstep(7.5, 12.0, t) * 5.0;
+    const fovRad = fovDeg * Math.PI / 180.0;
+    const aspect = W / H;
+    const proj = mat4Perspective(fovRad, aspect, 0.5, 420.0);
+    const view = mat4LookAt(eye, target, up);
+    const vp = mat4Mul(proj, view);
+
+    return {
+      eye, vp, aspect, tanHalfFov: Math.tan(fovRad * 0.5),
+      right: [rx, ry, rz], up: [ux, uy, uz], fwd: [fx, fy, fz]
+    };
+  }
+
+  function renderAt(tSec) {
+    const t = clamp(Number(tSec) || 0, 0.0, 12.0);
+    const cam = computeCamera(t);
+
+    const impact1 = (t >= 1.74) ? Math.exp(-Math.max(t - 1.78, 0.0) * 3.4) * smoothstep(1.74, 1.80, t) : 0.0;
+    const impact2 = (t >= 8.08) ? Math.exp(-Math.max(t - 8.15, 0.0) * 3.0) * smoothstep(8.08, 8.16, t) * 0.72 : 0.0;
+    const impactFlash = clamp(impact1 + impact2, 0.0, 1.15);
+
+    // MONUMENTAL WAVE #1: already 58m tall at t=0.0s with full curling crest visible under storm clouds!
+    // At t=1.80s: curling whitewater crest slams DIRECTLY into the twin hero towers (z=-43) in dead center frame,
+    // then collapses into the raging 3D flooded canyon bore by t=3.0s so the lens NEVER passes through the wave wall!
+    const wave1Z = -88.0 + t * 20.5 + smoothstep(1.72, 3.1, t) * 14.0;
+    const wave1H = mix(58.0, 54.0, smoothstep(0.0, 1.82, t)) * (1.0 - 0.72 * smoothstep(1.95, 3.15, t));
+    const wave1Curl = mix(24.0, 40.0, smoothstep(0.0, 1.82, t)) * (1.0 - 0.60 * smoothstep(2.0, 3.1, t));
+    const wave1Alpha = 1.0 - smoothstep(2.15, 3.10, t);
+
+    // MONUMENTAL WAVE #2 (7.0 -> 12.0s Climax — huge curling turquoise wall framed cleanly under dark storm sky!)
+    const w2Vis = smoothstep(6.7, 7.6, t);
+    const wave2Z = mix(-128.0, -48.0, smoothstep(6.8, 12.0, t));
+    const wave2H = mix(28.0, 68.0, smoothstep(6.8, 10.2, t)) * (1.0 - 0.08 * smoothstep(11.0, 12.0, t));
+    const wave2Curl = mix(18.0, 42.0, smoothstep(7.1, 11.4, t));
+
+    const floodLevel = mix(-0.4, 7.0, smoothstep(1.75, 4.2, t)) + smoothstep(7.5, 11.5, t) * 4.5;
+    const surgeStrength = smoothstep(1.65, 2.35, t);
+    const impactWaveZ = (t < 7.0) ? (-44.0 + Math.max(t - 1.76, 0.0) * 33.0) : (wave2Z + 20.0);
+
+    const boltInfo = buildLightningBolts(t, cam.right);
+    const lightning = boltInfo.totalLightning;
+
+    // ==================== PASS 1: HDR SCENE ====================
+    gl.bindFramebuffer(gl.FRAMEBUFFER, sceneFbo.fbo);
+    gl.viewport(0, 0, W, H);
+    gl.clearColor(0.008, 0.018, 0.045, 1.0);
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+
+    // 1A. Storm Sky
+    gl.disable(gl.DEPTH_TEST);
+    gl.disable(gl.BLEND);
+    gl.useProgram(progSky);
+    gl.uniform1f(uSky.time, t);
+    gl.uniform1f(uSky.lightning, lightning);
+    gl.uniform1f(uSky.impactFlash, impactFlash);
+    gl.uniform3fv(uSky.camPos, cam.eye);
+    gl.uniform3fv(uSky.camRight, cam.right);
+    gl.uniform3fv(uSky.camUp, cam.up);
+    gl.uniform3fv(uSky.camFwd, cam.fwd);
+    gl.uniform1f(uSky.aspect, cam.aspect);
+    gl.uniform1f(uSky.tanHalfFov, cam.tanHalfFov);
+    gl.bindVertexArray(emptyVao);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+    // 1B. 3D Neon Glass Skyscrapers
+    gl.enable(gl.DEPTH_TEST);
+    gl.depthMask(true);
+    gl.useProgram(progBldg);
+    gl.uniformMatrix4fv(uBldg.vp, false, cam.vp);
+    gl.uniform1f(uBldg.time, t);
+    gl.uniform3fv(uBldg.camPos, cam.eye);
+    gl.uniform1f(uBldg.lightning, lightning);
+    gl.uniform1f(uBldg.impactFlash, impactFlash);
+    gl.uniform1f(uBldg.floodLevel, floodLevel);
+    gl.uniform1f(uBldg.waveZ, t < 6.5 ? wave1Z : wave2Z);
+    gl.bindVertexArray(bldgVao);
+    gl.drawArraysInstanced(gl.TRIANGLES, 0, 30, bCount);
+
+    // 1C. Flooded Neon Ocean / Wet Avenue Surface
+    gl.useProgram(progWater);
+    gl.uniformMatrix4fv(uWater.vp, false, cam.vp);
+    gl.uniform1f(uWater.time, t);
+    gl.uniform1f(uWater.floodLevel, floodLevel);
+    gl.uniform1f(uWater.surgeStrength, surgeStrength);
+    gl.uniform1f(uWater.impactWaveZ, impactWaveZ);
+    gl.uniform3fv(uWater.camPos, cam.eye);
+    gl.uniform1f(uWater.lightning, lightning);
+    gl.uniform1f(uWater.impactFlash, impactFlash);
+    gl.bindVertexArray(waterMesh.vao);
+    gl.drawElements(gl.TRIANGLES, waterMesh.count, gl.UNSIGNED_INT, 0);
+
+    // 1D. Colossal Curling 3D Tsunami Wall(s)
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+    gl.useProgram(progWave);
+    gl.uniformMatrix4fv(uWave.vp, false, cam.vp);
+    gl.uniform1f(uWave.time, t);
+    gl.uniform3fv(uWave.camPos, cam.eye);
+    gl.uniform1f(uWave.lightning, lightning);
+    gl.uniform1f(uWave.impactFlash, impactFlash);
+    gl.bindVertexArray(waveMesh.vao);
+
+    if (wave1Alpha > 0.01) {
+      gl.uniform1f(uWave.waveZ, wave1Z);
+      gl.uniform1f(uWave.waveHeight, wave1H);
+      gl.uniform1f(uWave.waveCurl, wave1Curl);
+      gl.uniform1f(uWave.waveSpread, 118.0);
+      gl.uniform1f(uWave.waveSeed, 1.3);
+      gl.uniform1f(uWave.alphaScale, wave1Alpha);
+      gl.drawElements(gl.TRIANGLES, waveMesh.count, gl.UNSIGNED_INT, 0);
+    }
+
+    if (w2Vis > 0.01) {
+      gl.uniform1f(uWave.waveZ, wave2Z);
+      gl.uniform1f(uWave.waveHeight, wave2H);
+      gl.uniform1f(uWave.waveCurl, wave2Curl);
+      gl.uniform1f(uWave.waveSpread, 134.0);
+      gl.uniform1f(uWave.waveSeed, 5.7);
+      gl.uniform1f(uWave.alphaScale, w2Vis);
+      gl.drawElements(gl.TRIANGLES, waveMesh.count, gl.UNSIGNED_INT, 0);
+    }
+
+    // 1E. 1,900 Shattering Glass Shards
+    gl.depthMask(false);
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+    gl.useProgram(progShard);
+    gl.uniformMatrix4fv(uShard.vp, false, cam.vp);
+    gl.uniform1f(uShard.time, t);
+    gl.uniform3fv(uShard.camPos, cam.eye);
+    gl.bindVertexArray(shardVao);
+    gl.drawArraysInstanced(gl.TRIANGLES, 0, 3, SHARD_COUNT);
+
+    // 1F. Pass A: Alpha-blended Ocean Spray & Crest Mist (NO additive whiteout!)
+    gl.useProgram(progPart);
+    gl.uniformMatrix4fv(uPart.vp, false, cam.vp);
+    gl.uniform1f(uPart.time, t);
+    gl.uniform1f(uPart.waveZ, t < 6.4 ? wave1Z : wave2Z);
+    gl.uniform1f(uPart.waveHeight, t < 6.4 ? (wave1H * wave1Alpha) : (wave2H * w2Vis));
+    gl.uniform1f(uPart.viewportH, H);
+    gl.uniform1f(uPart.passMode, 0.0);
+    gl.bindVertexArray(partVao);
+    gl.drawArrays(gl.POINTS, 0, PART_COUNT);
+
+    // 1G. Pass B: Additive Blazing Sparks & Storm Rain Streaks
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE);
+    gl.uniform1f(uPart.passMode, 1.0);
+    gl.drawArrays(gl.POINTS, 0, PART_COUNT);
+
+    // 1H. 3D High-Voltage Lightning Bolts
+    if (boltInfo.vCount > 0) {
+      gl.bindBuffer(gl.ARRAY_BUFFER, boltVbo);
+      gl.bufferSubData(gl.ARRAY_BUFFER, 0, boltData.subarray(0, boltInfo.vCount * 5));
+      gl.useProgram(progBolt);
+      gl.uniformMatrix4fv(uBolt.vp, false, cam.vp);
+      gl.bindVertexArray(boltVao);
+      for (const d of boltInfo.draws) {
+        if (d.c === 0) gl.uniform3f(uBolt.color, 0.20, 0.90, 1.65);
+        else gl.uniform3f(uBolt.color, 1.65, 0.82, 0.22);
+        gl.drawArrays(gl.TRIANGLES, d.first, d.count);
+      }
+    }
+
+    gl.depthMask(true);
+    gl.disable(gl.BLEND);
+    gl.disable(gl.DEPTH_TEST);
+
+    // ==================== PASS 2: BLOOM ====================
+    gl.bindFramebuffer(gl.FRAMEBUFFER, bloomA.fbo);
+    gl.viewport(0, 0, BW, BH);
+    gl.useProgram(progBright);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, sceneFbo.tex);
+    gl.uniform1i(uBright.tex, 0);
+    gl.bindVertexArray(emptyVao);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+    gl.useProgram(progBlur);
+    gl.uniform1i(uBlur.tex, 0);
+    for (let iter = 0; iter < 2; iter++) {
+      const spread = 1.0 + iter * 1.4;
+      gl.bindFramebuffer(gl.FRAMEBUFFER, bloomB.fbo);
+      gl.bindTexture(gl.TEXTURE_2D, bloomA.tex);
+      gl.uniform2f(uBlur.dir, spread / BW, 0.0);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+      gl.bindFramebuffer(gl.FRAMEBUFFER, bloomA.fbo);
+      gl.bindTexture(gl.TEXTURE_2D, bloomB.tex);
+      gl.uniform2f(uBlur.dir, 0.0, spread / BH);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+    }
+
+    // ==================== PASS 3: FINAL COMPOSITE ====================
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.viewport(0, 0, W, H);
+    gl.useProgram(progComp);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, sceneFbo.tex);
+    gl.uniform1i(uComp.scene, 0);
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, bloomA.tex);
+    gl.uniform1i(uComp.bloom, 1);
+    gl.uniform1f(uComp.impactPulse, impact1);
+    gl.uniform1f(uComp.time, t);
+    gl.bindVertexArray(emptyVao);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+  }
+
+  window.renderAt = renderAt;
+  window.__shaderStatus = 'ok';
+  renderAt(0.0);
+
+  if (!manual) {
+    const start = performance.now();
+    const loop = (now) => {
+      const t = ((now - start) * 0.001) % 12.0;
+      renderAt(t);
+      requestAnimationFrame(loop);
+    };
+    requestAnimationFrame(loop);
+  }
+})();
+</script>
+</body>
+</html>

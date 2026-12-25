@@ -348,6 +348,153 @@
     </div>
   </header>
 
+  <!-- EPISODE 004 -->
+  <section class="card" id="ep004" data-episode>
+    <div class="ep-head">
+      <div class="ep-title">Episode 004 &mdash; Evolution of Earth in 12s</div>
+      <div class="ep-meta">Gemini Neon vs Gemini Helium &middot; 12.0s Real-Time WebGL2</div>
+    </div>
+
+    <div class="controls">
+      <button class="btn btn-primary" data-play type="button">Pause</button>
+      <button class="btn" data-replay type="button">Replay 0:00</button>
+      <button class="btn" data-jump="1.8" type="button">Jump to Impact (1.8s)</button>
+      <div class="scrubber-wrap">
+        <input data-scrubber type="range" min="0" max="12" step="0.05" value="0" aria-label="Episode 004 timeline">
+        <span class="timer" data-timer>00:00.0 / 00:12.0</span>
+      </div>
+    </div>
+
+    <div class="grid">
+      <div class="scene-box">
+        <div class="scene-top">
+          <div class="model-tag"><span class="dot dot-cyan"></span>TOP &middot; Gemini Neon</div>
+          <span class="status" data-status>Loading shader&hellip;</span>
+        </div>
+        <div class="frame-wrap">
+          <iframe data-scene src="episodes/004-earth-evolution/gemini-neon.html?manual=1&amp;ui=0" title="Gemini Neon Evolution of Earth WebGL2" loading="eager"></iframe>
+        </div>
+        <div class="scene-actions">
+          <a class="btn btn-primary" href="episodes/004-earth-evolution/gemini-neon.html" target="_blank" rel="noopener">Open Fullscreen &#8599;</a>
+          <a class="btn" href="https://github.com/RedOdin/codeonlyai/blob/main/episodes/004-earth-evolution/gemini-neon.html" target="_blank" rel="noopener">View Source &lt;/&gt;</a>
+        </div>
+      </div>
+
+      <div class="scene-box">
+        <div class="scene-top">
+          <div class="model-tag"><span class="dot dot-amber"></span>BOTTOM &middot; Gemini Helium</div>
+          <span class="status" data-status>Loading shader&hellip;</span>
+        </div>
+        <div class="frame-wrap">
+          <iframe data-scene src="episodes/004-earth-evolution/gemini-helium.html?manual=1&amp;ui=0" title="Gemini Helium Evolution of Earth WebGL2" loading="eager"></iframe>
+        </div>
+        <div class="scene-actions">
+          <a class="btn btn-primary" href="episodes/004-earth-evolution/gemini-helium.html" target="_blank" rel="noopener">Open Fullscreen &#8599;</a>
+          <a class="btn" href="https://github.com/RedOdin/codeonlyai/blob/main/episodes/004-earth-evolution/gemini-helium.html" target="_blank" rel="noopener">View Source &lt;/&gt;</a>
+        </div>
+      </div>
+    </div>
+
+    <div class="prompt-section">
+      <div class="prompt-head">
+        <h3>Exact Prompt (Episode 004 &mdash; 0 follow-ups)</h3>
+        <button class="btn btn-primary" data-copy="prompt004" type="button">Copy Exact Prompt</button>
+      </div>
+      <pre id="prompt004">Create a single self-contained HTML file rendering a 12-second, 60fps cinematic 3D real-time WebGL2 / GLSL animation titled "Evolution of Earth in 12 Seconds" in one unbroken shot, using pure code only (WebGL2 / GLSL shaders, zero external assets, zero external libraries/CDNs, zero textures, zero stock footage, zero AI video generators), framed cleanly for a 980x550 landscape battle viewport.
+
+Core Visual &amp; Retention Arc (0.0s to 12.0s):
+- t = 0.0s - 1.6s (INSTANT EPIC HOOK — ZERO black or empty intro): Frame 0.0s is ALREADY bright, colossal, high-contrast, and in dramatic motion! A blazing, fractured molten proto-Earth fills the viewport in 3D space — glowing incandescent magma cracks across dark volcanic crust, swirling superheated ember atmosphere, deep starfield with subtle cosmic nebula, dramatic rim lighting, and an incoming fiery asteroid streak racing toward the planet.
+- t = 1.6s - 2.0s (MAIN DROP — CATACLYSMIC IMPACT &amp; OCEAN GENESIS at t = 1.8s): At t = 1.8s, the massive fiery impactor slams into the molten surface with an explosive incandescent shockwave ring wrapping the 3D sphere, ejecting glowing molten debris arcs into orbit and triggering rapid planetary cooling!
+- t = 2.0s - 6.0s (PRIMORDIAL OCEANS &amp; CONTINENTS): Glowing turquoise-cyan deep oceans rush across the cooling crust, sculpting realistic emerald-and-ochre continents with animated swirling 3D white cloud bands, crisp Fresnel Rayleigh blue atmospheric scattering halo, and sparkling sun specular glints across the water.
+- t = 6.0s - 9.5s (DAWN OF CIVILIZATION — DAY TO NIGHT TERMINATOR SWEEP): The 3D camera orbits smoothly across the planet's day-night terminator as the dark hemisphere ignites with dense, glittering golden-amber and cyan city-light networks spanning every continent, delicate orbital satellite light trails, and shimmering green/violet aurora borealis dancing over the polar cap.
+- t = 9.5s - 12.0s (FUTURE EARTH — ORBITAL FINALE): Luminous cyan-gold planetary energy rings / orbital halo and crisp aurora ribbons pulse gently over the radiant night-and-day Earth as the camera sweeps in an awe-inspiring IMAX orbital glide.
+
+Visual Quality &amp; Cleanliness:
+- Cinema-grade 3D raymarched or high-detail procedural WebGL2 sphere + multi-octave fBM terrain/clouds/lava/city-lights + real specular water + Fresnel atmosphere + volumetric bloom/glow + ACES filmic tone mapping.
+- ZERO in-scene text, labels, dates, boxes, or UI overlays (outer battle frame handles all text cleanly).
+- Crisp high contrast against deep space so it looks breathtaking at 980x550 inside a vertical split-screen battle.
+
+Technical Contract (Mandatory):
+- Parse query params ?manual=1&amp;ui=0&amp;w=&lt;width&gt;&amp;h=&lt;height&gt; (fallback to full viewport when omitted).
+- Create WebGL2 context with { antialias: true, preserveDrawingBuffer: true, alpha: false }.
+- Expose deterministic window.renderAt(t) where t is time in seconds (0.0 to 12.0), deterministic for any t with zero jitter, AND autoplay smoothly when manual !== '1'.
+- Set window.__shaderStatus = 'ok' once compiled and initialized (or error string on failure).
+- Ensure document.querySelector('canvas').toDataURL('image/jpeg', 0.94) returns the complete clean WebGL2 frame.</pre>
+    </div>
+  </section>
+
+  <!-- EPISODE 003 -->
+  <section class="card" id="ep003" data-episode>
+    <div class="ep-head">
+      <div class="ep-title">Episode 003 &mdash; Tsunami vs Neon City</div>
+      <div class="ep-meta">Gemini Neon vs Gemini Helium &middot; 12.0s Real-Time WebGL2</div>
+    </div>
+
+    <div class="controls">
+      <button class="btn btn-primary" data-play type="button">Pause</button>
+      <button class="btn" data-replay type="button">Replay 0:00</button>
+      <button class="btn" data-jump="1.8" type="button">Jump to Impact (1.8s)</button>
+      <div class="scrubber-wrap">
+        <input data-scrubber type="range" min="0" max="12" step="0.05" value="0" aria-label="Episode 003 timeline">
+        <span class="timer" data-timer>00:00.0 / 00:12.0</span>
+      </div>
+    </div>
+
+    <div class="grid">
+      <div class="scene-box">
+        <div class="scene-top">
+          <div class="model-tag"><span class="dot dot-cyan"></span>TOP &middot; Gemini Neon</div>
+          <span class="status" data-status>Loading shader&hellip;</span>
+        </div>
+        <div class="frame-wrap">
+          <iframe data-scene src="episodes/003-tsunami-city/gemini-neon.html?manual=1&amp;ui=0" title="Gemini Neon Tsunami vs Neon City WebGL2" loading="lazy"></iframe>
+        </div>
+        <div class="scene-actions">
+          <a class="btn btn-primary" href="episodes/003-tsunami-city/gemini-neon.html" target="_blank" rel="noopener">Open Fullscreen &#8599;</a>
+          <a class="btn" href="https://github.com/RedOdin/codeonlyai/blob/main/episodes/003-tsunami-city/gemini-neon.html" target="_blank" rel="noopener">View Source &lt;/&gt;</a>
+        </div>
+      </div>
+
+      <div class="scene-box">
+        <div class="scene-top">
+          <div class="model-tag"><span class="dot dot-amber"></span>BOTTOM &middot; Gemini Helium</div>
+          <span class="status" data-status>Loading shader&hellip;</span>
+        </div>
+        <div class="frame-wrap">
+          <iframe data-scene src="episodes/003-tsunami-city/gemini-helium.html?manual=1&amp;ui=0" title="Gemini Helium Tsunami vs Neon City WebGL2" loading="lazy"></iframe>
+        </div>
+        <div class="scene-actions">
+          <a class="btn btn-primary" href="episodes/003-tsunami-city/gemini-helium.html" target="_blank" rel="noopener">Open Fullscreen &#8599;</a>
+          <a class="btn" href="https://github.com/RedOdin/codeonlyai/blob/main/episodes/003-tsunami-city/gemini-helium.html" target="_blank" rel="noopener">View Source &lt;/&gt;</a>
+        </div>
+      </div>
+    </div>
+
+    <div class="prompt-section">
+      <div class="prompt-head">
+        <h3>Exact Prompt (Episode 003 &mdash; Same Prompt)</h3>
+        <button class="btn btn-primary" data-copy="prompt003" type="button">Copy Exact Prompt</button>
+      </div>
+      <pre id="prompt003">Create a single, completely self-contained HTML file rendering a jaw-dropping, cinema-grade 12-second real-time 3D WebGL2 / GLSL animation: "Tsunami Hits a Neon Glass City".
+
+Strict Constraints:
+- ONE single self-contained .html file using pure WebGL2 / GLSL (or Canvas + WebGL2).
+- ZERO external libraries, ZERO CDNs, ZERO external fonts, ZERO external images/textures, ZERO AI video generators — 100% procedural code only.
+- Target viewport: 980x550 landscape frame (responsive to any ?w=&amp;h= size, DPR=1 when manual=1).
+- ZERO in-scene text, watermarks, timers, titles, or HUD overlays (the outer video frame handles all UI).
+- WebGL2 context MUST be created with { antialias: true, preserveDrawingBuffer: true, alpha: false }.
+
+Visual Direction &amp; Retention Arc (0.0s to 12.0s):
+1. t = 0.0s — INSTANT EPIC HOOK (ZERO dark/empty intro!): Dense towering neon glass skyscraper skyline (cyan, magenta, amber glowing windows, reflective wet avenue, storm clouds) with a colossal glowing cyan/bioluminescent 3D tsunami wall already rising and curling massively behind the skyline.
+2. t = 1.6s – 2.0s — MASSIVE TSUNAMI IMPACT (DROP AT t = 1.8s!): The curling wave crest slams directly into the glass skyscrapers — explosive whitewater foam &amp; cyan spray, hundreds of glittering shattered glass shards, electrical power-grid lightning arcs, and dramatic camera impact shake.
+3. t = 2.0s – 7.5s — FLOODED NEON CANYON SURGE: Turbulent 3D bioluminescent ocean waves surging down the neon skyscraper canyon with vivid neon tower reflections, whitewater foam wakes, driving rain, and periodic volumetric lightning.
+4. t = 7.5s – 12.0s — SECOND MEGA-WAVE CLIMAX &amp; CINEMATIC PULLBACK: A colossal second luminous curling mega-wave swells across the flooded metropolis with blazing foam crests and a heroic 3D camera pullback (no fade to black).
+
+Mandatory Technical Contract:
+- Parse query params manual=1, w, h; expose deterministic window.renderAt(t) (0.0 &lt;= t &lt;= 12.0); set window.__shaderStatus = 'ok' on success; autoplay smoothly via requestAnimationFrame when manual is not set.</pre>
+    </div>
+  </section>
+
   <!-- EPISODE 002 -->
   <section class="card" id="ep002" data-episode>
     <div class="ep-head">
@@ -372,7 +519,7 @@
           <span class="status" data-status>Loading shader&hellip;</span>
         </div>
         <div class="frame-wrap portrait">
-          <iframe data-scene src="episodes/002-hexagon-chaos/gemini-4-neon.html?manual=1&amp;ui=0" title="Hexagon Chaos Engine Live WebGL2" loading="eager"></iframe>
+          <iframe data-scene src="episodes/002-hexagon-chaos/gemini-4-neon.html?manual=1&amp;ui=0" title="Hexagon Chaos Engine Live WebGL2" loading="lazy"></iframe>
         </div>
         <div class="scene-actions">
           <a class="btn btn-primary" href="episodes/002-hexagon-chaos/gemini-4-neon.html" target="_blank" rel="noopener">Open Fullscreen &#8599;</a>

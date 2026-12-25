@@ -1,0 +1,1605 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Evolution of Earth in 12 Seconds</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #020308;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  canvas {
+    display: block;
+    background: #020308;
+  }
+</style>
+</head>
+<body>
+<canvas id="glcanvas"></canvas>
+<script>
+(() => {
+  'use strict';
+
+  const params = new URLSearchParams(window.location.search);
+  const manualMode = params.get('manual') === '1';
+  const paramW = parseInt(params.get('w'), 10);
+  const paramH = parseInt(params.get('h'), 10);
+  const hasExplicitSize = Number.isFinite(paramW) && paramW > 0 && Number.isFinite(paramH) && paramH > 0;
+
+  const canvas = document.getElementById('glcanvas');
+  let gl = null;
+
+  try {
+    gl = canvas.getContext('webgl2', {
+      antialias: true,
+      preserveDrawingBuffer: true,
+      alpha: false,
+      depth: false,
+      stencil: false,
+      powerPreference: 'high-performance'
+    });
+    if (!gl) {
+      window.__shaderStatus = 'error: WebGL2 not supported';
+      return;
+    }
+  } catch (err) {
+    window.__shaderStatus = 'error: ' + (err && err.message ? err.message : String(err));
+    return;
+  }
+
+  // =========================================================================
+  // SHADER SOURCES (GLSL ES 3.00)
+  // =========================================================================
+
+  const VS_FULLSCREEN = `#version 300 es
+precision highp float;
+out vec2 vUv;
+void main() {
+  vec2 pos = vec2(
+    float((gl_VertexID & 1) << 2) - 1.0,
+    float((gl_VertexID & 2) << 1) - 1.0
+  );
+  vUv = pos * 0.5 + 0.5;
+  gl_Position = vec4(pos, 0.0, 1.0);
+}`;
+
+  const FS_SCENE = `#version 300 es
+precision highp float;
+precision highp int;
+
+in vec2 vUv;
+out vec4 fragColor;
+
+uniform vec2 uResolution;
+uniform float uTime;
+uniform float uHdrEncode;
+
+const float PI = 3.14159265359;
+const float TAU = 6.28318530718;
+const float IMPACT_T = 1.80;
+
+// -------------------------------------------------------------------------
+// Rotation & Math Helpers
+// -------------------------------------------------------------------------
+mat2 rot2(float a) {
+  float s = sin(a), c = cos(a);
+  return mat2(c, -s, s, c);
+}
+
+vec3 rotY(vec3 p, float a) {
+  float s = sin(a), c = cos(a);
+  return vec3(c * p.x + s * p.z, p.y, -s * p.x + c * p.z);
+}
+
+// -------------------------------------------------------------------------
+// High-Quality Deterministic 3D Noise & fBM
+// -------------------------------------------------------------------------
+float hash13(vec3 p3) {
+  p3 = fract(p3 * 0.1031);
+  p3 += dot(p3, p3.zyx + 31.32);
+  return fract((p3.x + p3.y) * p3.z);
+}
+
+vec3 hash33(vec3 p3) {
+  p3 = fract(p3 * vec3(0.1031, 0.1030, 0.0973));
+  p3 += dot(p3, p3.yxz + 33.33);
+  return fract((p3.xxy + p3.yxx) * p3.zyx);
+}
+
+float noise3(vec3 x) {
+  vec3 i = floor(x);
+  vec3 f = fract(x);
+  vec3 u = f * f * (3.0 - 2.0 * f);
+
+  float n000 = hash13(i + vec3(0.0, 0.0, 0.0));
+  float n100 = hash13(i + vec3(1.0, 0.0, 0.0));
+  float n010 = hash13(i + vec3(0.0, 1.0, 0.0));
+  float n110 = hash13(i + vec3(1.0, 1.0, 0.0));
+  float n001 = hash13(i + vec3(0.0, 0.0, 1.0));
+  float n101 = hash13(i + vec3(1.0, 0.0, 1.0));
+  float n011 = hash13(i + vec3(0.0, 1.0, 1.0));
+  float n111 = hash13(i + vec3(1.0, 1.0, 1.0));
+
+  float nx00 = mix(n000, n100, u.x);
+  float nx10 = mix(n010, n110, u.x);
+  float nx01 = mix(n001, n101, u.x);
+  float nx11 = mix(n011, n111, u.x);
+  float nxy0 = mix(nx00, nx10, u.y);
+  float nxy1 = mix(nx01, nx11, u.y);
+  return mix(nxy0, nxy1, u.z);
+}
+
+const mat3 OCT_ROT = mat3(
+   0.00,  0.80,  0.60,
+  -0.80,  0.36, -0.48,
+  -0.60, -0.48,  0.64
+);
+
+float fbm4(vec3 p) {
+  float v = 0.0;
+  float a = 0.5;
+  for (int i = 0; i < 4; i++) {
+    v += a * noise3(p);
+    p = OCT_ROT * p * 2.03 + vec3(17.1, 31.7, 13.4);
+    a *= 0.5;
+  }
+  return v;
+}
+
+float fbm6(vec3 p) {
+  float v = 0.0;
+  float a = 0.5;
+  for (int i = 0; i < 6; i++) {
+    v += a * noise3(p);
+    p = OCT_ROT * p * 2.02 + vec3(11.3, 23.9, 7.1);
+    a *= 0.5;
+  }
+  return v;
+}
+
+float ridgedFbm(vec3 p, int oct) {
+  float v = 0.0;
+  float a = 0.55;
+  float weight = 1.0;
+  for (int i = 0; i < 5; i++) {
+    if (i >= oct) break;
+    float n = 1.0 - abs(noise3(p) * 2.0 - 1.0);
+    n = n * n * weight;
+    weight = clamp(n * 1.85, 0.15, 1.0);
+    v += n * a;
+    p = OCT_ROT * p * 2.12 + vec3(19.3, 5.7, 29.1);
+    a *= 0.5;
+  }
+  return v;
+}
+
+// -------------------------------------------------------------------------
+// Analytical Geometry Helpers
+// -------------------------------------------------------------------------
+vec2 intersectSphere(vec3 ro, vec3 rd, vec3 center, float radius) {
+  vec3 oc = ro - center;
+  float b = dot(oc, rd);
+  float c = dot(oc, oc) - radius * radius;
+  float h = b * b - c;
+  if (h < 0.0) return vec2(-1.0);
+  h = sqrt(h);
+  return vec2(-b - h, -b + h);
+}
+
+// Closest distance between ray (ro, rd) and 3D segment (a, b)
+// Returns vec3(minDist, segParam [0..1], rayParam t)
+vec3 raySegmentDist(vec3 ro, vec3 rd, vec3 a, vec3 b) {
+  vec3 ba = b - a;
+  vec3 oa = ro - a;
+  float bb = dot(ba, ba);
+  float br = dot(ba, rd);
+  float bo = dot(ba, oa);
+  float roa = dot(rd, oa);
+  float denom = max(bb - br * br, 1e-6);
+  float s = clamp((bo - br * roa) / denom, 0.0, 1.0);
+  vec3 pSeg = a + ba * s;
+  float tRay = max(dot(pSeg - ro, rd), 0.0);
+  vec3 pRay = ro + rd * tRay;
+  return vec3(length(pRay - pSeg), s, tRay);
+}
+
+// -------------------------------------------------------------------------
+// Planetary Spin, Impact Site & Asteroid Trajectory
+// -------------------------------------------------------------------------
+float getPlanetSpin(float t) {
+  return t * 0.23;
+}
+
+vec3 getImpactWorldAtImpact() {
+  return normalize(vec3(0.35, 0.21, 0.913));
+}
+
+vec3 getImpactLocal() {
+  return rotY(getImpactWorldAtImpact(), -getPlanetSpin(IMPACT_T));
+}
+
+vec3 getImpactWorld(float t) {
+  return rotY(getImpactLocal(), getPlanetSpin(t));
+}
+
+vec3 getAsteroidPos(float t) {
+  float u = clamp(t / IMPACT_T, 0.0, 1.0);
+  float s = mix(u, u * u, 0.36);
+  vec3 startP = vec3(1.48, 0.60, 0.42);
+  vec3 endP = getImpactWorldAtImpact() * 1.0;
+  vec3 arc = vec3(0.11, 0.14, 0.20) * sin(s * PI);
+  return mix(startP, endP, s) + arc;
+}
+
+// -------------------------------------------------------------------------
+// Geophysical Terrain, Magma & Clouds
+// -------------------------------------------------------------------------
+float getContinentHeight(vec3 p) {
+  vec3 warp = vec3(
+    fbm4(p * 1.65 + vec3(2.1, 4.7, 1.3)),
+    fbm4(p * 1.65 + vec3(8.3, 1.2, 6.4)),
+    fbm4(p * 1.65 + vec3(3.7, 9.1, 5.2))
+  );
+  vec3 q = p * 1.75 + (warp - 0.5) * 1.05;
+  float base = fbm6(q);
+  float ridges = ridgedFbm(p * 4.4 + (warp - 0.5) * 0.65, 4);
+  float h = base * 0.78 + ridges * 0.24 - 0.07;
+  // Slightly open polar Arctic/Antarctic structure
+  float polarMod = smoothstep(0.76, 0.96, abs(p.y)) * 0.08;
+  return h + polarMod;
+}
+
+float getMagmaCracks(vec3 p, float t) {
+  vec3 flow = vec3(
+    fbm4(p * 2.4 + vec3(0.0, t * 0.08, 0.0)),
+    fbm4(p * 2.4 + vec3(4.3, -t * 0.06, 2.1)),
+    fbm4(p * 2.4 + vec3(7.1, 1.9, t * 0.07))
+  );
+  vec3 q = p * 3.1 + (flow - 0.5) * 0.95;
+  float majorRifts = ridgedFbm(q, 4);
+  float minorVeins = ridgedFbm(p * 7.8 + (flow - 0.5) * 0.55, 3);
+  float c1 = pow(smoothstep(0.42, 0.92, majorRifts), 2.0);
+  float c2 = pow(smoothstep(0.54, 0.94, minorVeins), 2.5) * 0.75;
+  return clamp(c1 * 1.25 + c2, 0.0, 1.45);
+}
+
+float getCloudDensity(vec3 pLocal, float t, float evolClouds) {
+  // Rotate cloud layer independently with Coriolis swirl
+  vec3 pc = rotY(pLocal, t * 0.048);
+  float lat = pc.y;
+  // Zonal jet-stream shearing
+  pc = rotY(pc, sin(lat * 5.2) * 0.22 + lat * lat * 0.35);
+
+  vec3 w1 = vec3(
+    fbm4(pc * 2.3 + vec3(t * 0.03, 0.0, 1.4)),
+    fbm4(pc * 2.3 + vec3(5.2, t * 0.02, 3.1)),
+    fbm4(pc * 2.3 + vec3(2.8, 7.4, -t * 0.03))
+  );
+  vec3 q = pc * vec3(2.5, 4.1, 2.5) + (w1 - 0.5) * 1.35;
+  float c = fbm6(q);
+
+  // Subtle trade-wind cloud bands
+  float band = 0.07 * cos(lat * 10.5 + w1.x * 2.5);
+  c += band;
+
+  // Crisp wispy cumulus threshold
+  float density = smoothstep(0.49, 0.78, c);
+  density *= (0.72 + 0.28 * fbm4(pc * 9.5 + w1));
+  return clamp(density * evolClouds, 0.0, 1.0);
+}
+
+// -------------------------------------------------------------------------
+// Deep Space Starfield & Subtle Cosmic Nebula
+// -------------------------------------------------------------------------
+vec3 renderDeepSpace(vec3 rd, float t) {
+  vec3 col = vec3(0.004, 0.008, 0.020);
+
+  // Galactic band tilt
+  vec3 galN = normalize(vec3(0.32, 0.84, -0.44));
+  float galDist = abs(dot(rd, galN));
+  float galBand = exp(-galDist * 4.2);
+
+  // Domain-warped cosmic nebula
+  vec3 np = rd * 2.6;
+  float n1 = fbm4(np + vec3(1.2, 3.4, 0.7));
+  float n2 = fbm4(np * 2.1 + vec3(n1 * 1.4, -n1 * 0.9, 2.3));
+  float n3 = fbm4(np * 4.0 + vec3(n2 * 1.1));
+
+  vec3 nebBlue = vec3(0.025, 0.075, 0.19) * smoothstep(0.34, 0.82, n1);
+  vec3 nebTeal = vec3(0.02, 0.14, 0.18) * smoothstep(0.46, 0.85, n2) * galBand;
+  vec3 nebViolet = vec3(0.11, 0.04, 0.18) * smoothstep(0.48, 0.88, n3) * galBand;
+  vec3 nebWarm = vec3(0.16, 0.07, 0.03) * smoothstep(0.58, 0.90, n1 * n2 * 1.6) * galBand;
+
+  col += (nebBlue * 0.65 + nebTeal * 0.85 + nebViolet * 0.55 + nebWarm * 0.45);
+
+  // Multi-scale crisp pinpoint starfield
+  for (int layer = 0; layer < 3; layer++) {
+    float scale = (layer == 0) ? 95.0 : ((layer == 1) ? 185.0 : 320.0);
+    vec3 p = rd * scale;
+    vec3 cell = floor(p);
+    vec3 f = fract(p) - 0.5;
+    vec3 rnd = hash33(cell + float(layer) * 41.7);
+
+    float densityThresh = (layer == 0) ? 0.925 : ((layer == 1) ? 0.91 : 0.88);
+    if (rnd.x > densityThresh) {
+      vec3 offset = (rnd - 0.5) * 0.68;
+      float d = length(f - offset);
+      float size = mix(0.045, 0.11, fract(rnd.y * 13.7));
+      float star = exp(-pow(d / size, 2.0));
+      float twinkle = 0.76 + 0.24 * sin(t * (2.2 + rnd.z * 3.5) + rnd.y * 62.8);
+
+      // Realistic stellar blackbody tints
+      vec3 starCol = mix(
+        vec3(0.72, 0.86, 1.0),
+        mix(vec3(1.0, 0.96, 0.88), vec3(1.0, 0.76, 0.52), fract(rnd.z * 7.3)),
+        rnd.y
+      );
+      float bright = (layer == 0) ? 2.4 : ((layer == 1) ? 1.35 : 0.75);
+      col += starCol * star * twinkle * bright;
+    }
+  }
+
+  return col;
+}
+
+// -------------------------------------------------------------------------
+// Volumetric 3D Aurora Borealis (r = 1.03 .. 1.19)
+// -------------------------------------------------------------------------
+vec3 renderAurora(vec3 ro, vec3 rd, float t, float tMax, float auroraStrength) {
+  if (auroraStrength <= 0.001) return vec3(0.0);
+
+  vec2 hitOuter = intersectSphere(ro, rd, vec3(0.0), 1.19);
+  if (hitOuter.y < 0.0) return vec3(0.0);
+
+  float tStart = max(hitOuter.x, 0.0);
+  float tEnd = min(hitOuter.y, tMax);
+  if (tEnd <= tStart) return vec3(0.0);
+
+  const int STEPS = 18;
+  float dt = (tEnd - tStart) / float(STEPS);
+
+  // Magnetic pole slightly tilted toward the viewer side for dramatic polar framing
+  vec3 magN = normalize(vec3(0.16, 0.965, 0.205));
+  vec3 magRef = normalize(cross(magN, vec3(1.0, 0.0, 0.0)));
+  vec3 magRef2 = cross(magN, magRef);
+
+  vec3 accum = vec3(0.0);
+  float spin = getPlanetSpin(t) * 0.35;
+
+  for (int i = 0; i < STEPS; i++) {
+    float tCur = tStart + (float(i) + 0.5) * dt;
+    vec3 pos = ro + rd * tCur;
+    float r = length(pos);
+    if (r < 1.022 || r > 1.19) continue;
+
+    float alt = clamp((r - 1.025) / 0.16, 0.0, 1.0);
+    vec3 dir = pos / r;
+
+    // Magnetic latitude (both North & subtle South, strongest on visible North pole)
+    float sinLat = dot(dir, magN);
+    float absLat = abs(sinLat);
+    if (absLat < 0.74) continue;
+
+    // Azimuth around magnetic pole
+    float az = atan(dot(dir, magRef2), dot(dir, magRef)) - spin;
+
+    // Two undulating auroral curtain ovals
+    float wave1 = 0.032 * sin(az * 3.0 + t * 1.15) + 0.018 * sin(az * 7.0 - t * 1.85);
+    float wave2 = 0.026 * cos(az * 5.0 - t * 1.45) + 0.014 * sin(az * 11.0 + t * 2.2);
+
+    float ring1 = exp(-pow((absLat - (0.905 + wave1)) / 0.022, 2.0));
+    float ring2 = exp(-pow((absLat - (0.855 + wave2)) / 0.018, 2.0)) * 0.75;
+
+    // Fine vertical magnetic field striations
+    float rays = 0.45 + 0.55 * pow(
+      0.5 + 0.5 * sin(az * 34.0 + sin(az * 9.0 + t * 1.4) * 2.8 - t * 2.1),
+      2.0
+    );
+    float rays2 = 0.5 + 0.5 * noise3(vec3(cos(az) * 7.5, sin(az) * 7.5, t * 0.65));
+
+    // Vertical curtain intensity profile: bright bottom edge, wispy fading top
+    float vertProfile = smoothstep(0.0, 0.16, alt) * pow(1.0 - alt, 1.35);
+
+    // Subtle flicker/shimmer
+    float shimmer = 0.75 + 0.25 * sin(t * 2.4 + az * 4.0);
+
+    float dens = (ring1 + ring2) * rays * rays2 * vertProfile * shimmer;
+
+    // Physical oxygen/nitrogen emission colors by altitude
+    vec3 colLow = vec3(0.08, 1.05, 0.46);     // Electric emerald green
+    vec3 colMid = vec3(0.10, 0.90, 0.95);     // Luminous cyan-teal
+    vec3 colHigh = vec3(0.68, 0.18, 1.05);    // Shimmering violet-magenta
+    vec3 aurCol = mix(colLow, colMid, smoothstep(0.15, 0.52, alt));
+    aurCol = mix(aurCol, colHigh, smoothstep(0.48, 0.88, alt));
+
+    // Boost north pole slightly more
+    float northBias = smoothstep(-0.2, 0.4, sinLat) * 0.65 + 0.35;
+    accum += aurCol * dens * dt * 9.5 * northBias;
+  }
+
+  return accum * auroraStrength;
+}
+
+// -------------------------------------------------------------------------
+// Incoming Fiery Asteroid + Blazing Plasma Comet Trail (t = 0.0 .. 1.92)
+// -------------------------------------------------------------------------
+vec4 renderAsteroidAndTrail(vec3 ro, vec3 rd, float t, float tPlanet) {
+  if (t > 1.94) return vec4(0.0);
+
+  vec3 aPos = getAsteroidPos(min(t, IMPACT_T));
+  vec3 aNext = getAsteroidPos(min(t + 0.02, IMPACT_T));
+  vec3 aPrev = getAsteroidPos(max(t - 0.02, 0.0));
+  vec3 aVel = normalize(aNext - aPrev + vec3(1e-5));
+
+  float lifeFade = 1.0 - smoothstep(IMPACT_T - 0.02, IMPACT_T + 0.12, t);
+  vec3 glow = vec3(0.0);
+  float rockAlpha = 0.0;
+  vec3 rockCol = vec3(0.0);
+
+  // 1. Solid blazing rocky meteorite core
+  float rockR = 0.064 * (1.0 - smoothstep(IMPACT_T - 0.03, IMPACT_T + 0.02, t));
+  if (rockR > 0.002) {
+    vec2 hitRock = intersectSphere(ro, rd, aPos, rockR);
+    if (hitRock.x > 0.0 && hitRock.x < tPlanet) {
+      vec3 p = ro + rd * hitRock.x;
+      vec3 n = normalize(p - aPos);
+      // Spin meteorite texture
+      vec3 pn = rotY(n, t * 5.0);
+      float cr = ridgedFbm(pn * 5.5, 3);
+      float lead = clamp(dot(n, aVel) * 0.5 + 0.5, 0.0, 1.0);
+      vec3 charRock = vec3(0.12, 0.06, 0.04) * (0.5 + 0.8 * cr);
+      vec3 lavaSeams = vec3(2.8, 0.95, 0.18) * pow(cr, 2.2);
+      vec3 bowHeat = vec3(4.2, 2.8, 1.4) * pow(lead, 2.2);
+      rockCol = charRock + lavaSeams + bowHeat;
+      rockAlpha = 1.0;
+    }
+  }
+
+  // 2. Blazing fiery plasma tail & bow shock stretching behind trajectory
+  vec3 tailStart = aPos + aVel * 0.03;
+  vec3 tailEnd = aPos - aVel * 1.95;
+  vec3 seg = raySegmentDist(ro, rd, tailStart, tailEnd);
+  float dSeg = seg.x;
+  float s = seg.y;      // 0 at asteroid head, 1 at far tail
+  float tSeg = seg.z;
+
+  if (tSeg < tPlanet + 0.08) {
+    vec3 pNear = ro + rd * tSeg;
+    // Turbulent fire noise flowing backward along tail
+    float nFire = fbm4(pNear * 5.5 + aVel * t * 7.5);
+    float nSpark = fbm4(pNear * 14.0 + aVel * t * 12.0);
+
+    float width = mix(0.065, 0.22, pow(s, 0.8)) * (0.75 + 0.55 * nFire);
+    float core = exp(-pow(dSeg / (width * 0.42), 2.0));
+    float sheath = exp(-pow(dSeg / (width * 1.15), 2.0));
+    float halo = exp(-pow(dSeg / (width * 2.5), 2.0));
+
+    float tailAtten = pow(1.0 - s, 1.15);
+    float headFlare = exp(-pow(length(pNear - aPos) / 0.17, 2.0));
+
+    vec3 colCore = vec3(4.5, 3.6, 2.1);
+    vec3 colMid = vec3(3.4, 1.15, 0.18);
+    vec3 colOut = vec3(1.6, 0.28, 0.04);
+
+    glow += (colCore * core * 1.35 + colMid * sheath * 1.1 + colOut * halo * 0.45)
+          * tailAtten * (0.65 + 0.65 * nFire);
+    glow += vec3(5.0, 2.9, 1.1) * headFlare * (0.85 + 0.35 * nSpark);
+
+    // Hot sparks trailing off
+    float sparks = pow(max(nSpark - 0.58, 0.0) * 2.4, 3.0) * halo * (1.0 - s * 0.6);
+    glow += vec3(3.8, 1.6, 0.35) * sparks * 2.2;
+  }
+
+  glow *= lifeFade;
+  return vec4(mix(glow, rockCol + glow * 0.45, rockAlpha), rockAlpha);
+}
+
+// -------------------------------------------------------------------------
+// Cataclysmic Impact Fireball & 16 Ballistic Molten Debris Arcs (t=1.78..4.8)
+// -------------------------------------------------------------------------
+vec3 renderImpactEjecta(vec3 ro, vec3 rd, float t, float tPlanet) {
+  float dt = t - IMPACT_T;
+  if (dt < -0.04 || dt > 3.2) return vec3(0.0);
+
+  vec3 impW = getImpactWorld(t);
+  vec3 impAtZero = getImpactWorldAtImpact();
+  vec3 accum = vec3(0.0);
+
+  // 1. Blinding incandescent impact flash & expanding plasma plume
+  if (dt >= -0.03 && dt < 1.6) {
+    float dtn = max(dt, 0.0);
+    float flash = exp(-dtn * 5.2) * smoothstep(-0.03, 0.015, dt);
+    float plumeR = 0.08 + dtn * 0.52;
+
+    // Closest approach of ray to impact center
+    float tClose = max(dot(impW - ro, rd), 0.0);
+    if (tClose < tPlanet + 0.15) {
+      vec3 pClose = ro + rd * tClose;
+      float d = length(pClose - impW);
+      float nPlume = fbm4(pClose * 6.5 - impW * dtn * 3.5);
+
+      float coreFlash = exp(-pow(d / (0.14 + dtn * 0.25), 2.0)) * flash;
+      float fireDome = exp(-pow(d / (plumeR * (0.8 + 0.4 * nPlume)), 2.0))
+                     * exp(-dtn * 2.1) * smoothstep(-0.02, 0.04, dt);
+      float shockHalo = exp(-pow((d - plumeR * 1.15) / (0.06 + dtn * 0.08), 2.0))
+                      * exp(-dtn * 1.9) * smoothstep(0.0, 0.06, dt);
+
+      accum += vec3(5.8, 4.8, 3.2) * coreFlash * 2.2;
+      accum += mix(vec3(3.2, 0.95, 0.16), vec3(4.5, 2.8, 1.1), nPlume) * fireDome * 1.8;
+      accum += vec3(1.6, 2.8, 4.2) * shockHalo * 0.9; // Superheated plasma shock ring
+    }
+  }
+
+  // 2. 16 Deterministic Ballistic Molten Debris Arcs erupting into orbit
+  if (dt > 0.0 && dt < 3.1) {
+    vec3 up = impAtZero;
+    vec3 tang1 = normalize(cross(up, vec3(0.0, 1.0, 0.0)));
+    vec3 tang2 = cross(up, tang1);
+    float fade = smoothstep(0.0, 0.07, dt) * (1.0 - smoothstep(1.3, 3.05, dt));
+
+    for (int i = 0; i < 16; i++) {
+      float fi = float(i);
+      float ang = fi * 2.399963 + 0.4; // Golden angle spread
+      float elev = mix(0.28, 0.86, fract(fi * 0.371 + 0.15));
+      float speed = mix(0.62, 1.38, fract(fi * 0.618 + 0.23));
+
+      vec3 dir = normalize(up * elev + (cos(ang) * tang1 + sin(ang) * tang2) * sqrt(1.0 - elev * elev));
+
+      // Parabolic trajectory under radial gravity pull toward origin
+      float tHead = dt;
+      float tTail = max(0.0, dt - mix(0.22, 0.45, fract(fi * 0.43)));
+
+      vec3 pHead = impAtZero + dir * (speed * tHead) - impAtZero * (0.24 * tHead * tHead);
+      vec3 pTail = impAtZero + dir * (speed * tTail) - impAtZero * (0.24 * tTail * tTail);
+
+      // Keep ejecta above planet surface
+      float rH = length(pHead);
+      if (rH < 0.98) continue;
+      pHead = pHead / max(rH, 1e-4) * max(rH, 1.015);
+      float rT = length(pTail);
+      pTail = pTail / max(rT, 1e-4) * max(rT, 1.01);
+
+      vec3 seg = raySegmentDist(ro, rd, pHead, pTail);
+      float dSeg = seg.x;
+      float s = seg.y;
+      float tSeg = seg.z;
+
+      if (tSeg < tPlanet) {
+        float w = mix(0.016, 0.005, s);
+        float trail = exp(-pow(dSeg / w, 2.0)) * (1.0 - s * 0.82);
+        float head = exp(-pow(length((ro + rd * tSeg) - pHead) / 0.024, 2.0));
+
+        vec3 dCol = mix(vec3(4.2, 2.4, 0.75), vec3(2.4, 0.55, 0.08), s);
+        accum += (dCol * trail * 1.45 + vec3(5.2, 3.8, 1.9) * head * 1.7) * fade;
+      }
+    }
+  }
+
+  return accum;
+}
+
+// -------------------------------------------------------------------------
+// Orbital Satellite Light Trails (t = 6.2 .. 12.0)
+// -------------------------------------------------------------------------
+vec3 renderSatellites(vec3 ro, vec3 rd, float t, float tPlanet, float satStrength) {
+  if (satStrength <= 0.001) return vec3(0.0);
+
+  vec3 accum = vec3(0.0);
+  for (int i = 0; i < 5; i++) {
+    float fi = float(i);
+    float tiltX = (fi - 2.0) * 0.38 + 0.18;
+    float tiltZ = sin(fi * 2.1 + 0.7) * 0.55;
+    vec3 n = normalize(vec3(sin(tiltX), cos(tiltX) * cos(tiltZ), sin(tiltZ)));
+    float denom = dot(rd, n);
+    if (abs(denom) < 1e-4) continue;
+
+    float tHit = -dot(ro, n) / denom;
+    if (tHit <= 0.0 || tHit >= tPlanet) continue;
+
+    vec3 p = ro + rd * tHit;
+    float r = length(p);
+    float orbitR = 1.085 + fi * 0.036;
+    float dr = abs(r - orbitR);
+    if (dr > 0.04) continue;
+
+    vec3 uAxis = normalize(cross(n, vec3(0.0, 0.0, 1.0) + vec3(0.01, 0.0, 0.0)));
+    vec3 vAxis = cross(n, uAxis);
+    float az = atan(dot(p, vAxis), dot(p, uAxis));
+
+    float dirSign = (mod(fi, 2.0) < 0.5) ? 1.0 : -1.0;
+    float satAz = dirSign * (t * (1.15 + fi * 0.18) + fi * 1.75);
+    float diff = mod(satAz - az + TAU * 4.0, TAU);
+
+    // Sleek glowing comet arc trailing behind satellite
+    float trailLen = 1.45;
+    float inTrail = (1.0 - smoothstep(0.0, trailLen, diff)) * smoothstep(-0.02, 0.015, diff);
+    float head = exp(-pow(min(diff, TAU - diff) / 0.032, 2.0));
+
+    float lineSharp = exp(-pow(dr / 0.0038, 2.0));
+    float lineHalo = exp(-pow(dr / 0.014, 2.0)) * 0.32;
+
+    // Subtle faint full orbit guide shimmer
+    float faintTrack = exp(-pow(dr / 0.0022, 2.0)) * 0.06;
+
+    vec3 col = mix(vec3(0.18, 0.88, 1.0), vec3(1.0, 0.78, 0.34), fract(fi * 0.618));
+    accum += col * (lineSharp * (inTrail * 1.4 + head * 2.8) + lineHalo * (inTrail + head) + faintTrack);
+  }
+  return accum * satStrength;
+}
+
+// -------------------------------------------------------------------------
+// Future Earth Luminous Cyan-Gold Planetary Energy Rings (t = 9.0 .. 12.0)
+// -------------------------------------------------------------------------
+vec4 renderOrbitalRings(vec3 ro, vec3 rd, vec3 sunDir, float t, float tPlanet, float ringStrength) {
+  if (ringStrength <= 0.001) return vec4(0.0);
+
+  vec3 rNorm = normalize(vec3(0.32, 0.92, -0.22));
+  float denom = dot(rd, rNorm);
+  if (abs(denom) < 1e-4) return vec4(0.0);
+
+  float tHit = -dot(ro, rNorm) / denom;
+  if (tHit <= 0.0) return vec4(0.0);
+  // Proper 3D occlusion behind planet sphere
+  if (tHit > tPlanet) return vec4(0.0);
+
+  vec3 p = ro + rd * tHit;
+  float r = length(p);
+  if (r < 1.22 || r > 2.18) return vec4(0.0);
+
+  vec3 uAxis = normalize(cross(rNorm, vec3(0.0, 0.0, 1.0)));
+  vec3 vAxis = cross(rNorm, uAxis);
+  float az = atan(dot(p, vAxis), dot(p, uAxis));
+
+  // Radial expansion reveal during 9.0 -> 10.65s
+  float radialMask = smoothstep(1.24, 1.32, r) * (1.0 - smoothstep(1.94, 2.14, r));
+  float outerEdge = 1.22 + ringStrength * 1.08;
+  float sweepReveal = 1.0 - smoothstep(outerEdge - 0.14, outerEdge, r);
+
+  // Fine concentric orbital tracks & resonant energy bands
+  float tracks = 0.5 + 0.5 * sin(r * 135.0 - t * 2.2);
+  float tracks2 = 0.5 + 0.5 * sin(r * 52.0 + t * 1.4);
+  float sharpBands = pow(tracks, 4.0) * 0.55 + pow(tracks2, 3.0) * 0.45;
+
+  // Inner golden-amber energy band & outer electric-cyan halo bands
+  float innerGoldBand = exp(-pow((r - 1.39) / 0.065, 2.0));
+  float midCyanBand = exp(-pow((r - 1.62) / 0.14, 2.0));
+  float outerHaloBand = exp(-pow((r - 1.90) / 0.10, 2.0));
+
+  // Crisp glowing razor-thin orbital rail rings
+  float rail1 = exp(-pow((r - 1.34) / 0.006, 2.0));
+  float rail2 = exp(-pow((r - 1.50) / 0.005, 2.0));
+  float rail3 = exp(-pow((r - 1.78) / 0.007, 2.0));
+  float rail4 = exp(-pow((r - 1.98) / 0.005, 2.0));
+
+  // Rotating azimuthal energy pulses & data arcs
+  float pulse1 = pow(0.5 + 0.5 * sin(az * 3.0 - t * 1.35 + r * 4.0), 3.0);
+  float pulse2 = pow(0.5 + 0.5 * sin(az * 7.0 + t * 1.9 - r * 7.0), 4.0);
+  float pulseWave = 0.55 + 0.45 * sin(t * 2.1 - r * 6.0);
+
+  // Planet shadow cast across the night-side back of the rings (huge 3D depth!)
+  vec2 shadHit = intersectSphere(p, sunDir, vec3(0.0), 0.995);
+  float inShadow = (shadHit.x > 0.0) ? 0.36 : 1.0;
+
+  vec3 goldCol = vec3(1.55, 1.02, 0.32);
+  vec3 cyanCol = vec3(0.16, 1.15, 1.55);
+  vec3 whiteHot = vec3(1.6, 1.75, 1.95);
+
+  vec3 col = vec3(0.0);
+  col += goldCol * (innerGoldBand * (0.55 + 0.85 * sharpBands) + (rail1 + rail2) * (0.9 + 0.9 * pulse1));
+  col += cyanCol * (midCyanBand * (0.45 + 0.75 * sharpBands) + outerHaloBand * (0.5 + 0.6 * pulse2) + (rail3 + rail4) * (0.85 + 0.9 * pulse2));
+  col += whiteHot * (rail1 * pulse1 + rail3 * pulse2) * 0.75;
+
+  // Gentle breathing pulse & view grazing boost
+  float grazing = mix(0.75, 1.25, 1.0 - abs(denom));
+  col *= radialMask * sweepReveal * pulseWave * inShadow * grazing * ringStrength * 0.92;
+
+  float alpha = clamp(length(col) * 0.55, 0.0, 0.88);
+  return vec4(col, alpha);
+}
+
+// -------------------------------------------------------------------------
+// Rayleigh / Ember Atmospheric Halo Scattering
+// -------------------------------------------------------------------------
+vec3 renderAtmosphere(vec3 ro, vec3 rd, vec3 sunDir, float t, float tPlanet, float coolGlobal) {
+  const float R_ATM = 1.155;
+  vec2 hitAtm = intersectSphere(ro, rd, vec3(0.0), R_ATM);
+  if (hitAtm.y < 0.0) return vec3(0.0);
+
+  float tStart = max(hitAtm.x, 0.0);
+  float tEnd = min(hitAtm.y, tPlanet);
+  if (tEnd <= tStart) return vec3(0.0);
+
+  const int STEPS = 7;
+  float dt = (tEnd - tStart) / float(STEPS);
+
+  float cosTheta = dot(rd, sunDir);
+  float rayleighPhase = 0.75 * (1.0 + cosTheta * cosTheta);
+  float miePhase = 0.45 * pow(max(0.0, cosTheta), 6.0);
+
+  // Ember atmosphere color (t < 1.9s) vs crisp Rayleigh blue-cyan (t > 2.2s)
+  vec3 emberCol = vec3(1.85, 0.58, 0.14);
+  vec3 rayleighDay = vec3(0.18, 0.58, 1.25);
+  vec3 rayleighCyan = vec3(0.12, 0.82, 1.15);
+  vec3 sunsetCol = vec3(1.45, 0.44, 0.14);
+
+  vec3 accum = vec3(0.0);
+  for (int i = 0; i < STEPS; i++) {
+    float tCur = tStart + (float(i) + 0.5) * dt;
+    vec3 p = ro + rd * tCur;
+    float r = length(p);
+    float h = max(r - 1.0, 0.0);
+    float dens = exp(-h * 17.5);
+
+    vec3 n = p / r;
+    float ndl = dot(n, sunDir);
+
+    // Sunlit factor with smooth twilight wrap
+    float sunWrap = smoothstep(-0.32, 0.45, ndl);
+    float terminator = exp(-pow((ndl + 0.04) / 0.24, 2.0));
+
+    // Cool Earth atmosphere tint
+    vec3 coolTint = mix(rayleighDay, rayleighCyan, smoothstep(0.0, 0.09, h));
+    coolTint = mix(coolTint, sunsetCol, terminator * 0.55);
+    vec3 coolScat = coolTint * (sunWrap * (rayleighPhase + miePhase * 1.4) + 0.085);
+
+    // Molten proto-Earth superheated ember glow (radiates from below too!)
+    vec3 hotScat = emberCol * (0.72 + 0.75 * sunWrap + 0.35 * miePhase);
+
+    vec3 scat = mix(hotScat, coolScat, coolGlobal);
+    accum += scat * dens * dt;
+  }
+
+  return accum * 3.15;
+}
+
+// -------------------------------------------------------------------------
+// Main Planet Surface Shading (All Evolutionary Eras Seamlessly Blended)
+// -------------------------------------------------------------------------
+vec3 shadePlanet(vec3 ro, vec3 rd, float tHit, vec3 sunDir, float t) {
+  vec3 pWorld = ro + rd * tHit;
+  vec3 N = normalize(pWorld);
+  vec3 V = -rd;
+
+  float spin = getPlanetSpin(t);
+  vec3 pLocal = rotY(N, -spin);
+
+  // Impact great-circle angular distance
+  vec3 impLocal = getImpactLocal();
+  float impAng = acos(clamp(dot(pLocal, impLocal), -1.0, 1.0));
+
+  // Evolution timeline factors
+  float dtImp = t - IMPACT_T;
+  float shockR = max(0.0, dtImp) * 2.25;
+
+  // Regional cooling wave spreads radially from impact across the sphere
+  // (t = 1.8 -> 4.1s sweeps entire globe cleanly)
+  float coolWave = 0.0;
+  if (dtImp > 0.0) {
+    float waveFront = dtImp * 1.85 - 0.12;
+    coolWave = 1.0 - smoothstep(waveFront - 0.55, waveFront + 0.38, impAng);
+    // Ensure global completion smoothly by t = 4.5s
+    coolWave = max(coolWave, smoothstep(3.2, 4.6, t));
+  }
+
+  float oceanAppear = smoothstep(0.18, 0.82, coolWave);
+  float lushBio = smoothstep(2.6, 5.4, t) * oceanAppear;
+  float civFactor = smoothstep(5.85, 8.35, t);
+  float futureTech = smoothstep(8.2, 11.2, t);
+
+  // -----------------------------------------------------------------------
+  // 1. Geophysical Terrain & Tangent-Space Bump Normal
+  // -----------------------------------------------------------------------
+  float seaLevel = 0.485;
+  float h0 = getContinentHeight(pLocal);
+  float isLand = smoothstep(seaLevel - 0.012, seaLevel + 0.012, h0);
+
+  // Orthonormal tangent basis on sphere for crisp relief normals
+  vec3 T = normalize(cross(abs(N.y) < 0.95 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0), N));
+  vec3 B = cross(N, T);
+  float eps = 0.0055;
+  vec3 pT = rotY(normalize(N + T * eps), -spin);
+  vec3 pB = rotY(normalize(N + B * eps), -spin);
+  float hT = getContinentHeight(pT);
+  float hB = getContinentHeight(pB);
+
+  // Land mountain relief vs ocean micro-waves
+  float bumpStrength = mix(0.85, 2.9, isLand) * mix(1.3, 1.0, oceanAppear);
+  vec3 landNormal = normalize(N - (T * (hT - h0) + B * (hB - h0)) / eps * bumpStrength * 0.032);
+
+  // Subtle animated ocean ripples
+  float w1 = noise3(pLocal * 42.0 + vec3(t * 0.85, -t * 0.4, 0.0));
+  float w2 = noise3(pLocal * 42.0 + vec3(0.12, t * 0.6, -t * 0.7));
+  vec3 oceanNormal = normalize(N + (T * (w1 - 0.5) + B * (w2 - 0.5)) * 0.035);
+  vec3 surfN = normalize(mix(oceanNormal, landNormal, isLand));
+
+  float NdotL = dot(surfN, sunDir);
+  float geomNdotL = dot(N, sunDir);
+  float diff = max(NdotL, 0.0);
+  float twilight = smoothstep(-0.18, 0.22, geomNdotL);
+
+  // -----------------------------------------------------------------------
+  // 2. Molten Proto-Earth Crust & Blazing Magma Cracks (t = 0.0 .. 2.8s)
+  // -----------------------------------------------------------------------
+  float cracks = getMagmaCracks(pLocal, t);
+  float moltenHeat = 1.0 - smoothstep(0.0, 0.72, coolWave);
+
+  // Dark basaltic volcanic crust with glowing magma bounce & sun rim
+  float crustTex = fbm4(pLocal * 8.5);
+  vec3 basaltAlbedo = mix(vec3(0.035, 0.028, 0.032), vec3(0.11, 0.075, 0.065), crustTex);
+  vec3 hotSunCol = vec3(1.55, 0.92, 0.55);
+  vec3 basaltLit = basaltAlbedo * (hotSunCol * diff * 1.45 + vec3(0.18, 0.06, 0.03));
+
+  // Multi-temperature incandescent magma palette
+  vec3 magmaCol = mix(vec3(1.1, 0.08, 0.01), vec3(2.9, 0.72, 0.06), smoothstep(0.18, 0.58, cracks));
+  magmaCol = mix(magmaCol, vec3(4.8, 3.3, 1.25), smoothstep(0.62, 1.08, cracks));
+
+  // Magma bounce lighting onto neighboring dark crust
+  float crustGlow = smoothstep(0.08, 0.55, cracks) * 0.42;
+  vec3 protoColor = basaltLit + vec3(1.2, 0.28, 0.04) * crustGlow + magmaCol * smoothstep(0.15, 0.95, cracks) * 1.15;
+
+  // Dynamic fiery point-light cast by the incoming asteroid before impact!
+  if (t <= IMPACT_T + 0.15) {
+    vec3 aPos = getAsteroidPos(min(t, IMPACT_T));
+    vec3 toAst = aPos - pWorld;
+    float dAst = length(toAst);
+    float astAtten = 1.0 / (0.12 + dAst * dAst * 2.2);
+    float astNdl = max(dot(surfN, toAst / max(dAst, 1e-4)), 0.0);
+    float astFade = 1.0 - smoothstep(IMPACT_T, IMPACT_T + 0.15, t);
+    protoColor += vec3(3.4, 1.45, 0.35) * astAtten * astNdl * astFade * 1.65;
+  }
+
+  // -----------------------------------------------------------------------
+  // 3. Primordial Turquoise Oceans & Living Continents (t = 2.0 .. 12.0s)
+  // -----------------------------------------------------------------------
+  float oceanDepth = clamp((seaLevel - h0) * 5.2, 0.0, 1.0);
+  vec3 deepOcean = vec3(0.010, 0.065, 0.24);
+  vec3 midOcean = vec3(0.016, 0.22, 0.44);
+  vec3 shallowTurq = vec3(0.04, 0.72, 0.80);
+
+  vec3 oceanAlbedo = mix(shallowTurq, midOcean, smoothstep(0.0, 0.28, oceanDepth));
+  oceanAlbedo = mix(oceanAlbedo, deepOcean, smoothstep(0.24, 0.85, oceanDepth));
+
+  // Extra radiant turquoise luminescence right during primordial ocean genesis (t=2..5s)
+  float genesisGlow = smoothstep(1.85, 2.6, t) * (1.0 - smoothstep(4.5, 6.8, t));
+  oceanAlbedo = mix(oceanAlbedo, vec3(0.05, 0.84, 0.88), genesisGlow * 0.28 * (1.0 - oceanDepth * 0.55));
+
+  // Continent biomes (emerald forests, golden-ochre deserts, snow peaks, polar ice)
+  float lat = abs(pLocal.y);
+  float moist = fbm4(pLocal * 3.8 + vec3(12.4, 5.1, 8.7));
+  float landElev = clamp((h0 - seaLevel) * 4.5, 0.0, 1.0);
+
+  vec3 colEmerald = mix(vec3(0.045, 0.26, 0.11), vec3(0.11, 0.42, 0.14), moist);
+  vec3 colOchre = mix(vec3(0.56, 0.40, 0.19), vec3(0.74, 0.54, 0.27), moist);
+  vec3 colRock = vec3(0.28, 0.25, 0.22);
+  vec3 colSnow = vec3(0.88, 0.93, 0.98);
+
+  // Arid equatorial/subtropical belt + coastal richness
+  float desertMask = (1.0 - smoothstep(0.15, 0.45, lat)) * (1.0 - smoothstep(0.34, 0.62, moist));
+  vec3 landAlbedo = mix(colEmerald, colOchre, desertMask * 0.88);
+  // Early crust before full greenery is richer volcanic ochre/emerald
+  landAlbedo = mix(vec3(0.22, 0.20, 0.17), landAlbedo, lushBio);
+  // Mountain highlands & snow caps
+  landAlbedo = mix(landAlbedo, colRock, smoothstep(0.45, 0.75, landElev));
+  landAlbedo = mix(landAlbedo, colSnow, smoothstep(0.72, 0.92, landElev));
+  // Polar ice caps
+  float iceCap = smoothstep(0.76, 0.85, lat + (crustTex - 0.5) * 0.09) * smoothstep(2.4, 4.4, t);
+  landAlbedo = mix(landAlbedo, colSnow, iceCap);
+
+  // Combine ocean & land albedo
+  vec3 earthAlbedo = mix(oceanAlbedo, landAlbedo, isLand);
+
+  // Cloud shadow cast down onto the Earth surface!
+  float evolClouds = smoothstep(2.05, 3.35, t);
+  float cloudShadow = 1.0;
+  if (evolClouds > 0.01 && geomNdotL > -0.05) {
+    vec3 pCloudProj = normalize(pWorld + sunDir * 0.028);
+    float cShadDens = getCloudDensity(rotY(pCloudProj, -spin), t, evolClouds);
+    cloudShadow = 1.0 - cShadDens * 0.52;
+  }
+
+  // Sun lighting with warm twilight terminator shift
+  float termBand = exp(-pow((geomNdotL - 0.02) / 0.16, 2.0));
+  vec3 sunTint = mix(vec3(1.38, 1.32, 1.24), vec3(1.55, 0.65, 0.28), termBand * 0.65);
+
+  vec3 earthLit = earthAlbedo * (sunTint * diff * cloudShadow * 1.28 + vec3(0.015, 0.032, 0.068) * (0.4 + 0.6 * twilight));
+
+  // Crisp sparkling solar specular glints on water!
+  vec3 H = normalize(sunDir + V);
+  float NdotH = max(dot(oceanNormal, H), 0.0);
+  float specSharp = pow(NdotH, 96.0) * 2.15;
+  float specBroad = pow(NdotH, 18.0) * 0.34;
+  float fresnel = pow(1.0 - max(dot(N, V), 0.0), 4.2);
+  vec3 waterSpec = mix(vec3(1.4, 1.35, 1.2), vec3(1.6, 0.85, 0.45), termBand * 0.6)
+                 * (specSharp + specBroad) * (1.0 - isLand) * (1.0 - iceCap) * cloudShadow * smoothstep(-0.02, 0.14, geomNdotL);
+  earthLit += waterSpec;
+
+  // Subsurface turquoise glow & Rayleigh rim bounce on the Earth surface
+  earthLit += vec3(0.06, 0.42, 0.95) * fresnel * (0.28 + 0.65 * twilight);
+
+  // -----------------------------------------------------------------------
+  // 4. Blend Molten Proto-Earth -> Living Earth + Incandescent Shockwave Ring
+  // -----------------------------------------------------------------------
+  vec3 surfCol = mix(protoColor, earthLit, oceanAppear);
+
+  // Incandescent 3D shockwave ring & steaming cyan ocean front wrapping sphere
+  if (dtImp > 0.0 && dtImp < 2.9) {
+    float nEdge = (fbm4(pLocal * 9.0 + vec3(t * 0.8)) - 0.5) * 0.14;
+    float shockDist = impAng - (shockR + nEdge);
+    float ringMain = exp(-pow(shockDist / 0.072, 2.0)) * exp(-dtImp * 0.68);
+    float ringTrail = exp(-pow((shockDist + 0.24) / 0.14, 2.0)) * exp(-dtImp * 0.58);
+    float steamFront = exp(-pow((impAng - (dtImp * 1.85 - 0.12) + nEdge * 0.8) / 0.16, 2.0))
+                     * (1.0 - smoothstep(1.8, 2.8, dtImp));
+
+    surfCol += vec3(5.2, 3.7, 1.8) * ringMain * 1.85;
+    surfCol += vec3(2.8, 0.85, 0.18) * ringTrail * 1.1;
+    surfCol += vec3(0.18, 1.65, 1.85) * steamFront * 1.15;
+
+    // Residual glowing impact crater core cooling rapidly
+    float craterGlow = exp(-pow(impAng / 0.22, 2.0)) * exp(-dtImp * 1.15);
+    surfCol += vec3(4.2, 1.75, 0.35) * craterGlow * 1.6;
+  }
+
+  // -----------------------------------------------------------------------
+  // 5. Dawn of Civilization — Glittering Golden-Amber & Cyan City Lights
+  // -----------------------------------------------------------------------
+  if (civFactor > 0.001) {
+    float nightMask = 1.0 - smoothstep(-0.18, 0.13, geomNdotL);
+    float habitable = isLand * (1.0 - iceCap) * (1.0 - smoothstep(0.48, 0.75, lat));
+
+    if (nightMask * habitable > 0.002) {
+      // Coastal concentration boost (real megacities cluster near coasts!)
+      float coastal = 0.45 + 1.35 * exp(-pow((h0 - seaLevel - 0.045) / 0.075, 2.0));
+
+      // Regional population density envelope
+      float region = smoothstep(0.32, 0.72, fbm4(pLocal * 5.2 + vec3(4.1, 2.3, 9.2)));
+
+      // Dense metropolitan light clusters & fine glittering grid
+      float hubs = pow(max(noise3(pLocal * 24.0) * noise3(pLocal * 48.0 + 3.1), 0.0), 1.75);
+      float microSparks = pow(max(noise3(pLocal * 92.0 + 1.7), 0.0), 3.6);
+
+      // Luminous spiderweb highway & futuristic transit networks
+      float web = pow(smoothstep(0.54, 0.92, ridgedFbm(pLocal * 13.5, 3)), 2.2);
+
+      // Progressive ignition sweep as civilization expands
+      float pulse = 0.84 + 0.16 * sin(t * 2.6 + pLocal.x * 14.0 + pLocal.z * 11.0);
+
+      float goldIntensity = (hubs * 3.8 + microSparks * 2.6 + web * 1.35) * coastal * region;
+      float cyanIntensity = (web * 1.75 + microSparks * 1.2) * coastal * region * (0.28 + 0.72 * futureTech);
+
+      vec3 goldLights = mix(vec3(1.65, 0.82, 0.16), vec3(2.85, 2.15, 0.95), smoothstep(0.25, 0.95, hubs * 2.5));
+      vec3 cyanLights = vec3(0.22, 1.75, 2.35);
+
+      vec3 cityCol = (goldLights * goldIntensity + cyanLights * cyanIntensity)
+                   * nightMask * habitable * civFactor * pulse * 1.35;
+      surfCol += cityCol;
+    }
+  }
+
+  // Subtle green-violet aurora glow reflected onto the night polar ice cap
+  float auroraGlow = smoothstep(6.2, 8.2, t) * smoothstep(0.74, 0.93, pLocal.y) * (1.0 - smoothstep(-0.25, 0.20, geomNdotL));
+  surfCol += vec3(0.08, 0.34, 0.26) * auroraGlow * 0.65;
+
+  return surfCol;
+}
+
+// -------------------------------------------------------------------------
+// Elevated 3D Swirling Cloud Shell (r = 1.018)
+// -------------------------------------------------------------------------
+vec4 shadeClouds(vec3 ro, vec3 rd, vec3 sunDir, float t, float tPlanet) {
+  vec2 hitC = intersectSphere(ro, rd, vec3(0.0), 1.018);
+  if (hitC.x <= 0.0 || hitC.x >= tPlanet) return vec4(0.0);
+
+  vec3 pW = ro + rd * hitC.x;
+  vec3 N = normalize(pW);
+  float spin = getPlanetSpin(t);
+  vec3 pLocal = rotY(N, -spin);
+
+  float coolClouds = smoothstep(1.95, 3.25, t);
+  float hotAsh = 1.0 - smoothstep(1.65, 2.65, t);
+
+  // Swirling clouds on cool Earth + superheated glowing volcanic ash/ember veil on proto-Earth
+  float dCool = getCloudDensity(pLocal, t, coolClouds);
+  float dAsh = getCloudDensity(pLocal * 1.15 + vec3(t * 0.06, 0.0, 0.0), t * 1.6, hotAsh) * 0.58;
+
+  float ndl = dot(N, sunDir);
+  float lit = smoothstep(-0.14, 0.42, ndl);
+  float term = exp(-pow((ndl - 0.02) / 0.19, 2.0));
+
+  // Cool white clouds with warm sunset terminator tint & sapphire night bounce
+  vec3 dayCloud = vec3(1.24, 1.26, 1.30);
+  vec3 sunsetCloud = vec3(1.48, 0.66, 0.34);
+  vec3 nightCloud = vec3(0.035, 0.062, 0.125);
+  vec3 coolCol = mix(nightCloud, dayCloud, lit);
+  coolCol = mix(coolCol, sunsetCloud, term * 0.58);
+
+  // Volcanic ember ash clouds lit from beneath by molten magma!
+  vec3 ashCol = mix(vec3(0.85, 0.24, 0.05), vec3(1.85, 0.72, 0.18), 0.35 + 0.65 * lit);
+
+  float alpha = clamp(dCool * 0.86 + dAsh * 0.55, 0.0, 0.90);
+  vec3 col = mix(ashCol, coolCol, smoothstep(0.05, 0.85, coolClouds));
+
+  return vec4(col, alpha);
+}
+
+// -------------------------------------------------------------------------
+// Main Entry
+// -------------------------------------------------------------------------
+void main() {
+  float t = clamp(uTime, 0.0, 12.0);
+  vec2 uv = (gl_FragCoord.xy - 0.5 * uResolution) / uResolution.y;
+
+  // -----------------------------------------------------------------------
+  // Cinematic IMAX Orbital Camera Choreography (0.0s -> 12.0s)
+  // -----------------------------------------------------------------------
+  float camYaw = -0.05
+    + 0.10 * smoothstep(0.0, 2.0, t)
+    + 0.42 * smoothstep(2.0, 6.0, t)
+    + 0.48 * smoothstep(6.0, 9.8, t)
+    + 0.22 * smoothstep(9.6, 12.0, t);
+
+  float camPitch = 0.09
+    + 0.05 * smoothstep(1.8, 5.5, t)
+    + 0.22 * smoothstep(5.8, 9.0, t)
+    - 0.07 * smoothstep(9.4, 12.0, t);
+
+  float camDist = 2.86
+    + 0.16 * smoothstep(1.78, 2.6, t)
+    - 0.12 * smoothstep(2.8, 6.2, t)
+    + 0.18 * smoothstep(6.4, 9.4, t)
+    + 0.36 * smoothstep(9.2, 12.0, t);
+
+  // Subtle hero framing shift at t=0..2s so incoming asteroid has grand space on the right
+  float introBias = 1.0 - smoothstep(1.7, 3.4, t);
+  vec3 lookTarget = vec3(0.17 * introBias, 0.02 * introBias, 0.0);
+
+  // Damped IMAX shockwave camera shake right at t = 1.8s impact!
+  float dtImp = t - IMPACT_T;
+  vec3 shake = vec3(0.0);
+  if (dtImp > 0.0 && dtImp < 1.35) {
+    float env = exp(-dtImp * 4.8) * smoothstep(0.0, 0.03, dtImp);
+    shake = vec3(
+      sin(dtImp * 52.0) * 0.036,
+      cos(dtImp * 61.0) * 0.028,
+      sin(dtImp * 37.0) * 0.015
+    ) * env;
+  }
+
+  vec3 camDir = vec3(
+    sin(camYaw) * cos(camPitch),
+    sin(camPitch),
+    cos(camYaw) * cos(camPitch)
+  );
+  vec3 ro = camDir * camDist + lookTarget + shake;
+  vec3 forward = normalize(lookTarget - ro);
+  vec3 worldUp = normalize(vec3(-0.07 * introBias + 0.05 * smoothstep(9.0, 12.0, t), 1.0, 0.0));
+  vec3 right = normalize(cross(forward, worldUp));
+  vec3 up = cross(right, forward);
+
+  float focal = 2.15;
+  vec3 rd = normalize(forward * focal + right * uv.x + up * uv.y);
+
+  // -----------------------------------------------------------------------
+  // Dynamic Sun Trajectory (Dramatic Rim -> Bright Oceans -> Terminator Sweep)
+  // -----------------------------------------------------------------------
+  float sunOffset = 1.05
+    - 0.36 * smoothstep(1.6, 3.8, t)
+    + 1.32 * smoothstep(5.4, 9.2, t)
+    + 0.12 * smoothstep(9.2, 12.0, t);
+  float sunAz = camYaw - sunOffset;
+  float sunEl = 0.34 - 0.14 * smoothstep(5.8, 10.5, t);
+  vec3 sunDir = normalize(vec3(
+    sin(sunAz) * cos(sunEl),
+    sin(sunEl),
+    cos(sunAz) * cos(sunEl)
+  ));
+
+  // Global evolution switches
+  float coolGlobal = smoothstep(1.82, 3.25, t);
+  float auroraStrength = smoothstep(6.3, 8.1, t);
+  float satStrength = smoothstep(6.2, 7.9, t);
+  float ringStrength = smoothstep(9.0, 10.65, t);
+
+  // -----------------------------------------------------------------------
+  // 1. Deep Space Background + Distant Solar Corona Glare
+  // -----------------------------------------------------------------------
+  vec3 col = renderDeepSpace(rd, t);
+
+  vec2 hitPlanet = intersectSphere(ro, rd, vec3(0.0), 1.0);
+  float tPlanet = (hitPlanet.x > 0.0) ? hitPlanet.x : 1e5;
+
+  // Solar corona & horizon flare when sun is behind/near the limb
+  float sunAlign = max(dot(rd, sunDir), 0.0);
+  if (tPlanet > 1e4) {
+    float sunCore = pow(sunAlign, 420.0) * 6.5;
+    float sunHalo = pow(sunAlign, 22.0) * 0.72;
+    float sunRay = pow(sunAlign, 8.0) * 0.14;
+    vec3 sunCol = mix(vec3(1.4, 0.75, 0.35), vec3(0.85, 1.05, 1.35), coolGlobal);
+    col += sunCol * (sunCore + sunHalo + sunRay);
+  }
+
+  // -----------------------------------------------------------------------
+  // 2. Backside Orbital Rings & Satellites (behind planet? handled by tPlanet)
+  //    Planet Surface + Elevated Swirling 3D Clouds
+  // -----------------------------------------------------------------------
+  if (hitPlanet.x > 0.0) {
+    vec3 surf = shadePlanet(ro, rd, hitPlanet.x, sunDir, t);
+    vec4 clouds = shadeClouds(ro, rd, sunDir, t, hitPlanet.x);
+    col = mix(surf, clouds.rgb, clouds.a);
+  }
+
+  // -----------------------------------------------------------------------
+  // 3. Atmospheric Rayleigh / Ember Scattering Halo
+  // -----------------------------------------------------------------------
+  vec3 atm = renderAtmosphere(ro, rd, sunDir, t, tPlanet, coolGlobal);
+  col += atm;
+
+  // -----------------------------------------------------------------------
+  // 4. 3D Volumetric Aurora Borealis (t = 6.3 .. 12.0s)
+  // -----------------------------------------------------------------------
+  col += renderAurora(ro, rd, t, tPlanet, auroraStrength);
+
+  // -----------------------------------------------------------------------
+  // 5. Orbital Satellite Light Trails (t = 6.2 .. 12.0s)
+  // -----------------------------------------------------------------------
+  col += renderSatellites(ro, rd, t, tPlanet, satStrength);
+
+  // -----------------------------------------------------------------------
+  // 6. Luminous Cyan-Gold Planetary Energy Rings (t = 9.0 .. 12.0s)
+  // -----------------------------------------------------------------------
+  vec4 rings = renderOrbitalRings(ro, rd, sunDir, t, tPlanet, ringStrength);
+  col = col * (1.0 - rings.a * 0.35) + rings.rgb;
+
+  // -----------------------------------------------------------------------
+  // 7. Incoming Fiery Asteroid + Plasma Trail (t = 0.0 .. 1.92s)
+  // -----------------------------------------------------------------------
+  vec4 ast = renderAsteroidAndTrail(ro, rd, t, tPlanet);
+  col = mix(col, ast.rgb, ast.a) + ast.rgb * (1.0 - ast.a);
+
+  // -----------------------------------------------------------------------
+  // 8. Cataclysmic Impact Fireball & Ballistic Molten Debris (t = 1.78 .. 4.8s)
+  // -----------------------------------------------------------------------
+  col += renderImpactEjecta(ro, rd, t, tPlanet);
+
+  // Subtle screen-wide warm shockwave flash pulse right at impact t = 1.80s
+  if (dtImp > -0.02 && dtImp < 0.45) {
+    float globalFlash = exp(-max(dtImp, 0.0) * 11.0) * smoothstep(-0.02, 0.012, dtImp);
+    col += vec3(1.15, 0.82, 0.45) * globalFlash * 0.38;
+  }
+
+  // If fallback to 8-bit FBO, soft-encode HDR into [0..1]
+  if (uHdrEncode > 0.5) {
+    col = col / (1.0 + col * 0.25);
+  }
+
+  fragColor = vec4(max(col, 0.0), 1.0);
+}`;
+
+  const FS_PREFILTER = `#version 300 es
+precision highp float;
+in vec2 vUv;
+out vec4 fragColor;
+
+uniform sampler2D uScene;
+uniform float uHdrEncode;
+
+void main() {
+  vec3 c = texture(uScene, vUv).rgb;
+  if (uHdrEncode > 0.5) {
+    c = c / max(1.0 - c * 0.25, 0.05);
+  }
+  float lum = dot(c, vec3(0.2126, 0.7152, 0.0722));
+  float knee = 0.45;
+  float thresh = 0.78;
+  float soft = clamp(lum - thresh + knee, 0.0, 2.0 * knee);
+  soft = (soft * soft) / (4.0 * knee + 1e-4);
+  float contrib = max(soft, lum - thresh) / max(lum, 1e-4);
+  vec3 bright = c * clamp(contrib, 0.0, 2.5);
+  // Clamp extreme spikes slightly so bloom stays silky
+  bright = min(bright, vec3(6.0));
+  if (uHdrEncode > 0.5) {
+    bright = bright / (1.0 + bright * 0.25);
+  }
+  fragColor = vec4(bright, 1.0);
+}`;
+
+  const FS_BLUR = `#version 300 es
+precision highp float;
+in vec2 vUv;
+out vec4 fragColor;
+
+uniform sampler2D uTex;
+uniform vec2 uDir;
+
+void main() {
+  // 9-tap separable Gaussian blur with wide cinema spread
+  const float w0 = 0.2270270270;
+  const float w1 = 0.1945945946;
+  const float w2 = 0.1216216216;
+  const float w3 = 0.0540540541;
+  const float w4 = 0.0162162162;
+
+  vec3 res = texture(uTex, vUv).rgb * w0;
+  res += texture(uTex, vUv + uDir * 1.35).rgb * w1;
+  res += texture(uTex, vUv - uDir * 1.35).rgb * w1;
+  res += texture(uTex, vUv + uDir * 3.10).rgb * w2;
+  res += texture(uTex, vUv - uDir * 3.10).rgb * w2;
+  res += texture(uTex, vUv + uDir * 5.20).rgb * w3;
+  res += texture(uTex, vUv - uDir * 5.20).rgb * w3;
+  res += texture(uTex, vUv + uDir * 7.60).rgb * w4;
+  res += texture(uTex, vUv - uDir * 7.60).rgb * w4;
+
+  fragColor = vec4(res, 1.0);
+}`;
+
+  const FS_COMPOSITE = `#version 300 es
+precision highp float;
+in vec2 vUv;
+out vec4 fragColor;
+
+uniform sampler2D uScene;
+uniform sampler2D uBloomTight;
+uniform sampler2D uBloomWide;
+uniform float uHdrEncode;
+
+vec3 decodeHdr(vec3 c) {
+  if (uHdrEncode > 0.5) {
+    return c / max(1.0 - c * 0.25, 0.05);
+  }
+  return c;
+}
+
+vec3 acesFilm(vec3 x) {
+  const float a = 2.51;
+  const float b = 0.03;
+  const float c = 2.43;
+  const float d = 0.59;
+  const float e = 0.14;
+  return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
+}
+
+void main() {
+  // Subtle optical edge chromatic aberration for IMAX lens feel
+  vec2 fromCenter = vUv - 0.5;
+  float r2 = dot(fromCenter, fromCenter);
+  vec2 caOffset = fromCenter * r2 * 0.0045;
+
+  vec3 scene;
+  scene.r = decodeHdr(texture(uScene, vUv + caOffset).rgb).r;
+  scene.g = decodeHdr(texture(uScene, vUv).rgb).g;
+  scene.b = decodeHdr(texture(uScene, vUv - caOffset).rgb).b;
+
+  vec3 bTight = decodeHdr(texture(uBloomTight, vUv).rgb);
+  vec3 bWide = decodeHdr(texture(uBloomWide, vUv).rgb);
+
+  // Subtle horizontal anamorphic cinematic streak on ultra-bright peaks
+  vec3 anam = (
+    decodeHdr(texture(uBloomWide, vUv + vec2(0.035, 0.0)).rgb) +
+    decodeHdr(texture(uBloomWide, vUv - vec2(0.035, 0.0)).rgb)
+  ) * 0.14 * vec3(0.75, 0.92, 1.25);
+
+  vec3 col = scene + bTight * 0.42 + bWide * 0.34 + anam;
+
+  // Exposure & ACES filmic tone mapping
+  col *= 1.06;
+  col = acesFilm(col);
+
+  // Subtle cinema vignette preserving bright edges
+  float vig = 1.0 - smoothstep(0.45, 1.28, length(fromCenter * vec2(1.18, 1.05)));
+  col *= mix(0.82, 1.0, vig);
+
+  // Crisp sRGB gamma + subtle contrast polish
+  col = pow(max(col, 0.0), vec3(1.0 / 2.2));
+  col = smoothstep(vec3(-0.008), vec3(1.008), col);
+
+  // Micro-dither to prevent 8-bit banding in deep space gradients
+  float dither = fract(sin(dot(gl_FragCoord.xy, vec2(12.9898, 78.233))) * 43758.5453) - 0.5;
+  col += dither / 255.0;
+
+  fragColor = vec4(clamp(col, 0.0, 1.0), 1.0);
+}`;
+
+  // =========================================================================
+  // WEBGL2 PROGRAM & FBO HELPERS
+  // =========================================================================
+
+  function compileShader(type, src) {
+    const sh = gl.createShader(type);
+    gl.shaderSource(sh, src);
+    gl.compileShader(sh);
+    if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
+      const info = gl.getShaderInfoLog(sh) || 'unknown shader compile error';
+      gl.deleteShader(sh);
+      throw new Error(info);
+    }
+    return sh;
+  }
+
+  function createProgram(vsSrc, fsSrc) {
+    const vs = compileShader(gl.VERTEX_SHADER, vsSrc);
+    const fs = compileShader(gl.FRAGMENT_SHADER, fsSrc);
+    const prog = gl.createProgram();
+    gl.attachShader(prog, vs);
+    gl.attachShader(prog, fs);
+    gl.linkProgram(prog);
+    gl.deleteShader(vs);
+    gl.deleteShader(fs);
+    if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+      const info = gl.getProgramInfoLog(prog) || 'unknown program link error';
+      gl.deleteProgram(prog);
+      throw new Error(info);
+    }
+    return prog;
+  }
+
+  const extFloat = gl.getExtension('EXT_color_buffer_float') || gl.getExtension('EXT_color_buffer_half_float');
+  let useFloatFbo = !!extFloat;
+
+  function createRenderTarget(w, h, tryFloat) {
+    const tex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+
+    const internalFormat = tryFloat ? gl.RGBA16F : gl.RGBA8;
+    const type = tryFloat ? gl.HALF_FLOAT : gl.UNSIGNED_BYTE;
+    gl.texImage2D(gl.TEXTURE_2D, 0, internalFormat, w, h, 0, gl.RGBA, type, null);
+
+    const fbo = gl.createFramebuffer();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+
+    const status = gl.checkFramebufferStatus(gl.FRAMEBUFFER);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.bindTexture(gl.TEXTURE_2D, null);
+
+    if (status !== gl.FRAMEBUFFER_COMPLETE) {
+      gl.deleteFramebuffer(fbo);
+      gl.deleteTexture(tex);
+      return null;
+    }
+    return { fbo, tex, w, h };
+  }
+
+  function destroyRenderTarget(rt) {
+    if (!rt) return;
+    gl.deleteFramebuffer(rt.fbo);
+    gl.deleteTexture(rt.tex);
+  }
+
+  // =========================================================================
+  // INITIALIZE PIPELINE
+  // =========================================================================
+
+  let progScene, progPrefilter, progBlur, progComposite;
+  let uScene, uPrefilter, uBlur, uComposite;
+  let vao;
+  let rtScene = null, rtBloomA = null, rtBloomB = null, rtBloomWideA = null, rtBloomWideB = null;
+  let width = 980;
+  let height = 550;
+
+  try {
+    progScene = createProgram(VS_FULLSCREEN, FS_SCENE);
+    progPrefilter = createProgram(VS_FULLSCREEN, FS_PREFILTER);
+    progBlur = createProgram(VS_FULLSCREEN, FS_BLUR);
+    progComposite = createProgram(VS_FULLSCREEN, FS_COMPOSITE);
+
+    uScene = {
+      res: gl.getUniformLocation(progScene, 'uResolution'),
+      time: gl.getUniformLocation(progScene, 'uTime'),
+      hdrEnc: gl.getUniformLocation(progScene, 'uHdrEncode')
+    };
+    uPrefilter = {
+      scene: gl.getUniformLocation(progPrefilter, 'uScene'),
+      hdrEnc: gl.getUniformLocation(progPrefilter, 'uHdrEncode')
+    };
+    uBlur = {
+      tex: gl.getUniformLocation(progBlur, 'uTex'),
+      dir: gl.getUniformLocation(progBlur, 'uDir')
+    };
+    uComposite = {
+      scene: gl.getUniformLocation(progComposite, 'uScene'),
+      bloomTight: gl.getUniformLocation(progComposite, 'uBloomTight'),
+      bloomWide: gl.getUniformLocation(progComposite, 'uBloomWide'),
+      hdrEnc: gl.getUniformLocation(progComposite, 'uHdrEncode')
+    };
+
+    vao = gl.createVertexArray();
+  } catch (err) {
+    window.__shaderStatus = 'error: ' + (err && err.message ? err.message : String(err));
+    return;
+  }
+
+  function rebuildRenderTargets(w, h) {
+    destroyRenderTarget(rtScene);
+    destroyRenderTarget(rtBloomA);
+    destroyRenderTarget(rtBloomB);
+    destroyRenderTarget(rtBloomWideA);
+    destroyRenderTarget(rtBloomWideB);
+
+    const bw = Math.max(2, Math.floor(w / 2));
+    const bh = Math.max(2, Math.floor(h / 2));
+    const ww = Math.max(2, Math.floor(w / 4));
+    const wh = Math.max(2, Math.floor(h / 4));
+
+    if (useFloatFbo) {
+      rtScene = createRenderTarget(w, h, true);
+      if (!rtScene) {
+        useFloatFbo = false;
+      }
+    }
+    if (!useFloatFbo) {
+      rtScene = createRenderTarget(w, h, false);
+    }
+
+    rtBloomA = createRenderTarget(bw, bh, useFloatFbo);
+    rtBloomB = createRenderTarget(bw, bh, useFloatFbo);
+    rtBloomWideA = createRenderTarget(ww, wh, useFloatFbo);
+    rtBloomWideB = createRenderTarget(ww, wh, useFloatFbo);
+
+    if (!rtScene || !rtBloomA || !rtBloomB || !rtBloomWideA || !rtBloomWideB) {
+      throw new Error('Failed to initialize WebGL2 framebuffers');
+    }
+  }
+
+  function updateSize() {
+    if (hasExplicitSize) {
+      width = paramW;
+      height = paramH;
+      canvas.width = width;
+      canvas.height = height;
+      canvas.style.width = width + 'px';
+      canvas.style.height = height + 'px';
+    } else {
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const cssW = Math.max(1, window.innerWidth);
+      const cssH = Math.max(1, window.innerHeight);
+      width = Math.max(2, Math.round(cssW * dpr));
+      height = Math.max(2, Math.round(cssH * dpr));
+      canvas.width = width;
+      canvas.height = height;
+      canvas.style.width = cssW + 'px';
+      canvas.style.height = cssH + 'px';
+    }
+    rebuildRenderTargets(width, height);
+  }
+
+  try {
+    updateSize();
+  } catch (err) {
+    window.__shaderStatus = 'error: ' + (err && err.message ? err.message : String(err));
+    return;
+  }
+
+  // =========================================================================
+  // DETERMINISTIC RENDER PIPELINE
+  // =========================================================================
+
+  function drawFullscreen() {
+    gl.bindVertexArray(vao);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+  }
+
+  function renderAt(t) {
+    const time = Number.isFinite(t) ? Math.max(0.0, Math.min(12.0, t)) : 0.0;
+    const hdrEncodeFlag = useFloatFbo ? 0.0 : 1.0;
+
+    gl.disable(gl.BLEND);
+    gl.disable(gl.DEPTH_TEST);
+
+    // Pass 1: Full-Resolution 3D Raytraced / Volumetric HDR Earth Scene
+    gl.bindFramebuffer(gl.FRAMEBUFFER, rtScene.fbo);
+    gl.viewport(0, 0, rtScene.w, rtScene.h);
+    gl.useProgram(progScene);
+    gl.uniform2f(uScene.res, rtScene.w, rtScene.h);
+    gl.uniform1f(uScene.time, time);
+    gl.uniform1f(uScene.hdrEnc, hdrEncodeFlag);
+    drawFullscreen();
+
+    // Pass 2: Bright-Pass Prefilter -> Half-Res Bloom A
+    gl.bindFramebuffer(gl.FRAMEBUFFER, rtBloomA.fbo);
+    gl.viewport(0, 0, rtBloomA.w, rtBloomA.h);
+    gl.useProgram(progPrefilter);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, rtScene.tex);
+    gl.uniform1i(uPrefilter.scene, 0);
+    gl.uniform1f(uPrefilter.hdrEnc, hdrEncodeFlag);
+    drawFullscreen();
+
+    // Pass 3a/b: Tight Separable Gaussian Bloom (Half-Res)
+    gl.useProgram(progBlur);
+    gl.uniform1i(uBlur.tex, 0);
+
+    gl.bindFramebuffer(gl.FRAMEBUFFER, rtBloomB.fbo);
+    gl.viewport(0, 0, rtBloomB.w, rtBloomB.h);
+    gl.bindTexture(gl.TEXTURE_2D, rtBloomA.tex);
+    gl.uniform2f(uBlur.dir, 1.0 / rtBloomB.w, 0.0);
+    drawFullscreen();
+
+    gl.bindFramebuffer(gl.FRAMEBUFFER, rtBloomA.fbo);
+    gl.viewport(0, 0, rtBloomA.w, rtBloomA.h);
+    gl.bindTexture(gl.TEXTURE_2D, rtBloomB.tex);
+    gl.uniform2f(uBlur.dir, 0.0, 1.0 / rtBloomA.h);
+    drawFullscreen();
+
+    // Pass 4a/b/c/d: Wide Cinema Bloom (Quarter-Res, 2 iterations)
+    gl.bindFramebuffer(gl.FRAMEBUFFER, rtBloomWideA.fbo);
+    gl.viewport(0, 0, rtBloomWideA.w, rtBloomWideA.h);
+    gl.bindTexture(gl.TEXTURE_2D, rtBloomA.tex);
+    gl.uniform2f(uBlur.dir, 1.2 / rtBloomWideA.w, 0.0);
+    drawFullscreen();
+
+    gl.bindFramebuffer(gl.FRAMEBUFFER, rtBloomWideB.fbo);
+    gl.viewport(0, 0, rtBloomWideB.w, rtBloomWideB.h);
+    gl.bindTexture(gl.TEXTURE_2D, rtBloomWideA.tex);
+    gl.uniform2f(uBlur.dir, 0.0, 1.2 / rtBloomWideB.h);
+    drawFullscreen();
+
+    gl.bindFramebuffer(gl.FRAMEBUFFER, rtBloomWideA.fbo);
+    gl.viewport(0, 0, rtBloomWideA.w, rtBloomWideA.h);
+    gl.bindTexture(gl.TEXTURE_2D, rtBloomWideB.tex);
+    gl.uniform2f(uBlur.dir, 1.8 / rtBloomWideA.w, 0.0);
+    drawFullscreen();
+
+    gl.bindFramebuffer(gl.FRAMEBUFFER, rtBloomWideB.fbo);
+    gl.viewport(0, 0, rtBloomWideB.w, rtBloomWideB.h);
+    gl.bindTexture(gl.TEXTURE_2D, rtBloomWideA.tex);
+    gl.uniform2f(uBlur.dir, 0.0, 1.8 / rtBloomWideB.h);
+    drawFullscreen();
+
+    // Pass 5: Final ACES Filmic Composite to Screen
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.viewport(0, 0, width, height);
+    gl.useProgram(progComposite);
+
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, rtScene.tex);
+    gl.uniform1i(uComposite.scene, 0);
+
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, rtBloomA.tex);
+    gl.uniform1i(uComposite.bloomTight, 1);
+
+    gl.activeTexture(gl.TEXTURE2);
+    gl.bindTexture(gl.TEXTURE_2D, rtBloomWideB.tex);
+    gl.uniform1i(uComposite.bloomWide, 2);
+
+    gl.uniform1f(uComposite.hdrEnc, hdrEncodeFlag);
+    drawFullscreen();
+  }
+
+  window.renderAt = renderAt;
+  window.__shaderStatus = 'ok';
+
+  // Render bright, dramatic Frame 0.0 immediately on init
+  renderAt(0.0);
+
+  if (!hasExplicitSize) {
+    window.addEventListener('resize', () => {
+      updateSize();
+      if (manualMode) renderAt(0.0);
+    });
+  }
+
+  if (!manualMode) {
+    let startMs = null;
+    function tick(now) {
+      if (startMs === null) startMs = now;
+      const elapsed = ((now - startMs) * 0.001) % 12.0;
+      renderAt(elapsed);
+      requestAnimationFrame(tick);
+    }
+    requestAnimationFrame(tick);
+  }
+})();
+</script>
+</body>
+</html>
