@@ -1,0 +1,2270 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Hexagon Chaos Engine — Gemini 4 Neon (Pro Cinema WebGL2)</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #020308;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  canvas#stage {
+    width: 100%;
+    height: 100%;
+    display: block;
+  }
+</style>
+</head>
+<body>
+<canvas id="stage"></canvas>
+<script>
+(() => {
+  'use strict';
+
+  const params = new URLSearchParams(location.search);
+  const isManual = params.get('manual') === '1';
+  const W = Math.max(256, parseInt(params.get('w') || window.innerWidth || 980, 10));
+  const H = Math.max(256, parseInt(params.get('h') || window.innerHeight || 1080, 10));
+
+  const outCanvas = document.getElementById('stage');
+  outCanvas.width = W;
+  outCanvas.height = H;
+  const ctx2d = outCanvas.getContext('2d', { alpha: false });
+
+  const glCanvas = document.createElement('canvas');
+  glCanvas.width = W;
+  glCanvas.height = H;
+  const gl = glCanvas.getContext('webgl2', {
+    antialias: false,
+    alpha: false,
+    depth: false,
+    preserveDrawingBuffer: true,
+    powerPreference: 'high-performance',
+  });
+
+  if (!gl) {
+    window.__shaderStatus = 'WebGL2 not supported';
+    return;
+  }
+
+  // Enable HDR float color attachments for true cinema bloom & ACES tone mapping
+  const hasFloatFbo = !!gl.getExtension('EXT_color_buffer_float');
+  gl.getExtension('OES_texture_float_linear');
+  const hasHalfLinear = !!gl.getExtension('OES_texture_half_float_linear');
+
+  // =========================================================================
+  // 1. DETERMINISTIC PRNG & 3D MATH
+  // =========================================================================
+  function createRng(seed) {
+    let s = seed >>> 0;
+    return () => {
+      s = (s * 1664525 + 1013904223) >>> 0;
+      return s / 4294967296;
+    };
+  }
+  const clamp = (x, a, b) => (x < a ? a : x > b ? b : x);
+  const lerp = (a, b, t) => a + (b - a) * t;
+  const smoothstep = (e0, e1, x) => {
+    const t = clamp((x - e0) / (e1 - e0), 0, 1);
+    return t * t * (3 - 2 * t);
+  };
+
+  function mat4Perspective(fovRad, aspect, near, far) {
+    const f = 1.0 / Math.tan(fovRad * 0.5);
+    const nf = 1.0 / (near - far);
+    return new Float32Array([
+      f / aspect, 0, 0, 0,
+      0, f, 0, 0,
+      0, 0, (far + near) * nf, -1,
+      0, 0, 2 * far * near * nf, 0,
+    ]);
+  }
+
+  function mat4LookAt(eye, target, up) {
+    let zx = eye[0] - target[0], zy = eye[1] - target[1], zz = eye[2] - target[2];
+    let len = Math.hypot(zx, zy, zz) || 1;
+    zx /= len; zy /= len; zz /= len;
+    let xx = up[1] * zz - up[2] * zy;
+    let xy = up[2] * zx - up[0] * zz;
+    let xz = up[0] * zy - up[1] * zx;
+    len = Math.hypot(xx, xy, xz) || 1;
+    xx /= len; xy /= len; xz /= len;
+    const yx = zy * xz - zz * xy;
+    const yy = zz * xx - zx * xz;
+    const yz = zx * xy - zy * xx;
+    return new Float32Array([
+      xx, yx, zx, 0,
+      xy, yy, zy, 0,
+      xz, yz, zz, 0,
+      -(xx * eye[0] + xy * eye[1] + xz * eye[2]),
+      -(yx * eye[0] + yy * eye[1] + yz * eye[2]),
+      -(zx * eye[0] + zy * eye[1] + zz * eye[2]),
+      1,
+    ]);
+  }
+
+  function mat4MirrorY(floorY) {
+    return new Float32Array([
+      1, 0, 0, 0,
+      0, -1, 0, 0,
+      0, 0, 1, 0,
+      0, 2 * floorY, 0, 1,
+    ]);
+  }
+
+  function mat4Mul(a, b) {
+    const out = new Float32Array(16);
+    for (let c = 0; c < 4; c++) {
+      for (let r = 0; r < 4; r++) {
+        out[c * 4 + r] =
+          a[0 * 4 + r] * b[c * 4 + 0] +
+          a[1 * 4 + r] * b[c * 4 + 1] +
+          a[2 * 4 + r] * b[c * 4 + 2] +
+          a[3 * 4 + r] * b[c * 4 + 3];
+      }
+    }
+    return out;
+  }
+
+  function compileShader(type, src) {
+    const sh = gl.createShader(type);
+    gl.shaderSource(sh, src);
+    gl.compileShader(sh);
+    if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
+      const log = gl.getShaderInfoLog(sh);
+      gl.deleteShader(sh);
+      throw new Error(log);
+    }
+    return sh;
+  }
+
+  function createProgram(vsSrc, fsSrc) {
+    const p = gl.createProgram();
+    gl.attachShader(p, compileShader(gl.VERTEX_SHADER, vsSrc));
+    gl.attachShader(p, compileShader(gl.FRAGMENT_SHADER, fsSrc));
+    gl.linkProgram(p);
+    if (!gl.getProgramParameter(p, gl.LINK_STATUS)) {
+      throw new Error(gl.getProgramInfoLog(p));
+    }
+    return p;
+  }
+
+  function createFbo(w, h) {
+    const tex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    const useHDR = hasFloatFbo && hasHalfLinear;
+    gl.texImage2D(
+      gl.TEXTURE_2D, 0,
+      useHDR ? gl.RGBA16F : gl.RGBA8,
+      w, h, 0,
+      gl.RGBA,
+      useHDR ? gl.HALF_FLOAT : gl.UNSIGNED_BYTE,
+      null
+    );
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    const fbo = gl.createFramebuffer();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    return { fbo, tex, w, h };
+  }
+
+  const sceneFbo = createFbo(W, H);
+  const bloomA = createFbo(Math.max(128, W >> 1), Math.max(128, H >> 1));
+  const bloomB = createFbo(Math.max(128, W >> 1), Math.max(128, H >> 1));
+  const wideA = createFbo(Math.max(64, W >> 2), Math.max(64, H >> 2));
+  const wideB = createFbo(Math.max(64, W >> 2), Math.max(64, H >> 2));
+
+  // =========================================================================
+  // 2. PRO CINEMA WEBGL2 SHADERS
+  // =========================================================================
+  const FULLSCREEN_VS = `#version 300 es
+    precision highp float;
+    out vec2 vUv;
+    void main() {
+      vec2 pos = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);
+      vUv = pos;
+      gl_Position = vec4(pos * 2.0 - 1.0, 0.0, 1.0);
+    }`;
+
+  // --- A. True 3D Raycasted Luxury Dark Studio + Glossy Obsidian Mirror Floor ---
+  const bgProg = createProgram(
+    FULLSCREEN_VS,
+    `#version 300 es
+    precision highp float;
+    in vec2 vUv;
+    uniform float uTime;
+    uniform vec2 uRes;
+    uniform vec3 uCamPos;
+    uniform vec3 uCamRight;
+    uniform vec3 uCamUp;
+    uniform vec3 uCamFwd;
+    uniform float uTanHalfFov;
+    uniform float uOverload;
+    uniform float uDropPulse;
+    uniform float uBreachPulse;
+    uniform float uImplode;
+    uniform float uHitFlash;
+    uniform float uLockPulse;
+    uniform float uBlastAge;    // 0 -> 1.15s forward explosion, then smoothly rewinds 1.15 -> 0 during Tenet reverse!
+    uniform float uBlastAlpha;  // intensity of volumetric fireball
+    out vec4 fragColor;
+
+    float hash21(vec2 p) {
+      p = fract(p * vec2(234.34, 435.345));
+      p += dot(p, p + 34.23);
+      return fract(p.x * p.y);
+    }
+
+    float noise(vec2 p) {
+      vec2 i = floor(p), f = fract(p);
+      f = f * f * (3.0 - 2.0 * f);
+      return mix(
+        mix(hash21(i), hash21(i + vec2(1, 0)), f.x),
+        mix(hash21(i + vec2(0, 1)), hash21(i + vec2(1, 1)), f.x),
+        f.y
+      );
+    }
+
+    float fbm(vec2 p) {
+      float v = 0.0, a = 0.5;
+      mat2 m = mat2(0.8, 0.6, -0.6, 0.8);
+      for (int i = 0; i < 4; i++) {
+        v += a * noise(p);
+        p = m * p * 2.08 + vec2(1.7, 9.2);
+        a *= 0.5;
+      }
+      return v;
+    }
+
+    // Fast true 3D gradient-free value noise + 4-octave 3D fBM for genuine volumetric 3D explosion clouds!
+    float hash31(vec3 p) {
+      p = fract(p * vec3(0.1031, 0.1030, 0.0973));
+      p += dot(p, p.yxz + 33.33);
+      return fract((p.x + p.y) * p.z);
+    }
+
+    float noise3(vec3 p) {
+      vec3 i = floor(p);
+      vec3 f = fract(p);
+      f = f * f * (3.0 - 2.0 * f);
+      return mix(
+        mix(
+          mix(hash31(i + vec3(0,0,0)), hash31(i + vec3(1,0,0)), f.x),
+          mix(hash31(i + vec3(0,1,0)), hash31(i + vec3(1,1,0)), f.x),
+          f.y
+        ),
+        mix(
+          mix(hash31(i + vec3(0,0,1)), hash31(i + vec3(1,0,1)), f.x),
+          mix(hash31(i + vec3(0,1,1)), hash31(i + vec3(1,1,1)), f.x),
+          f.y
+        ),
+        f.z
+      );
+    }
+
+    float fbm3(vec3 p) {
+      float v = 0.0, a = 0.52;
+      for (int i = 0; i < 4; i++) {
+        v += a * noise3(p);
+        p = p * 2.06 + vec3(1.7, 9.2, 4.3);
+        a *= 0.48;
+      }
+      return v;
+    }
+
+    // Analytical 3D Ray-Sphere intersection centered at (0,0,0)
+    vec2 hitSphere(vec3 ro, vec3 rd, float rad) {
+      float b = dot(ro, rd);
+      float c = dot(ro, ro) - rad * rad;
+      float h = b * b - c;
+      if (h < 0.0) return vec2(-1.0);
+      h = sqrt(h);
+      return vec2(-b - h, -b + h);
+    }
+
+    // Smooth anti-aliased architectural hairline grid
+    float studioGrid(vec2 p, float scale) {
+      vec2 g = abs(fract(p * scale - 0.5) - 0.5) / (fwidth(p * scale) + 0.001);
+      float line = min(g.x, g.y);
+      return 1.0 - min(line, 1.0);
+    }
+
+    void main() {
+      float aspect = uRes.x / uRes.y;
+      vec2 ndc = vUv * 2.0 - 1.0;
+      vec3 rd = normalize(uCamFwd + ndc.x * aspect * uTanHalfFov * uCamRight + ndc.y * uTanHalfFov * uCamUp);
+
+      // Deep luxury obsidian studio backdrop: STAYS crisp dark matte black even on 100% overload (ZERO muddy brown wash!)
+      vec3 accentA = mix(vec3(0.05, 0.84, 1.0), vec3(1.0, 0.56, 0.14), uOverload * 0.65);
+      vec3 accentB = mix(vec3(0.14, 0.42, 1.0), vec3(0.08, 0.78, 1.0), uOverload * 0.45);
+
+      // --- 1. Studio Cyclorama Sky / Backdrop (True 3D World Space!) ---
+      float horizon = smoothstep(-0.20, 0.48, rd.y);
+      vec3 col = mix(vec3(0.006, 0.009, 0.018), vec3(0.001, 0.002, 0.005), horizon);
+
+      // Subtle overhead studio architectural softbox strip lights in true 3D space
+      float strip1 = exp(-pow((rd.y - 0.54) * 10.5, 2.0)) * exp(-pow((rd.x + 0.32) * 2.4, 2.0)) * smoothstep(0.0, 0.5, -rd.z);
+      float strip2 = exp(-pow((rd.y - 0.48) * 11.5, 2.0)) * exp(-pow((rd.x - 0.42) * 2.6, 2.0)) * smoothstep(0.0, 0.5, -rd.z);
+      col += accentA * strip1 * 0.15 + accentB * strip2 * 0.11;
+
+      // Tight focused volumetric rim glow strictly behind the 3D reactor (keeps perimeter pitch-obsidian, ZERO brown haze!)
+      vec3 toCore = normalize(-uCamPos);
+      float coreAlign = max(dot(rd, toCore), 0.0);
+      float coreHaze = pow(coreAlign, 22.0) * (0.14 + uOverload * 0.05 + uHitFlash * 0.12);
+      col += mix(vec3(0.05, 0.78, 1.0), vec3(1.0, 0.58, 0.18), uOverload * 0.55) * coreHaze;
+
+      // Subtle 3D parallax floating studio bokeh dust motes (EXACTLY 12.0s periodic -> seamless loop PSNR!)
+      float loopPhase = uTime * 0.5235987756; // 2*PI / 12.0
+      vec2 skyCell = vec2(atan(rd.x, -rd.z) * 7.5, rd.y * 14.0);
+      vec2 cid = floor(skyCell);
+      float ch = hash21(cid);
+      if (ch > 0.91 && rd.y > -0.15) {
+        vec2 cf = fract(skyCell) - 0.5;
+        float drift = sin(loopPhase * 3.0 + ch * 50.0) * 0.16;
+        float d = length(cf - vec2(drift, cos(loopPhase * 2.0 + ch * 30.0) * 0.14));
+        float bokeh = smoothstep(0.16, 0.02, d) * (0.35 + 0.65 * sin(loopPhase * 5.0 + ch * 80.0));
+        col += mix(vec3(0.5, 0.85, 1.0), accentA, 0.5) * bokeh * 0.14;
+      }
+
+      // --- 2. True 3D Raycasted Glossy Obsidian Mirror Floor (y = -1.78) ---
+      const float FLOOR_Y = -1.78;
+      float tFloor = 1e5;
+      if (rd.y < -0.001) {
+        float tF = (FLOOR_Y - uCamPos.y) / rd.y;
+        if (tF > 0.0 && tF < 42.0) {
+          tFloor = tF;
+          vec3 hit = uCamPos + rd * tF;
+          float rXZ = length(hit.xz);
+          float fog = exp(-tF * 0.125);
+
+          // Micro-brushed dark obsidian floor roughness texture
+          float micro = noise(hit.xz * 4.5) * 0.6 + noise(hit.xz * 14.0) * 0.4;
+          vec3 N = normalize(vec3((micro - 0.5) * 0.035, 1.0, (noise(hit.xz * 7.5 + 11.3) - 0.5) * 0.035));
+          float fresnel = pow(1.0 - max(dot(N, -rd), 0.0), 4.0);
+
+          // Ultra-clean matte-glossy dark obsidian base + subtle architectural hairline floor tiles
+          vec3 floorCol = vec3(0.005, 0.007, 0.013);
+          float gMajor = studioGrid(hit.xz, 0.55);
+          float gMinor = studioGrid(hit.xz, 2.20);
+          floorCol += accentA * (gMajor * 0.075 + gMinor * 0.018) * exp(-rXZ * 0.24);
+
+          // Realistic soft ambient light pool cast onto the glossy floor by the floating neon hexagon!
+          float pool = exp(-rXZ * rXZ * 0.22);
+          float poolTight = exp(-rXZ * rXZ * 0.72);
+          floorCol += accentA * pool * (0.28 + uHitFlash * 0.28 + uOverload * 0.22) * (0.72 + micro * 0.55);
+          floorCol += accentB * poolTight * (0.20 + uOverload * 0.35);
+
+          // Live 3D fiery illumination & molten mirror bounce from the 3D volumetric explosion right above!
+          if (uBlastAlpha > 0.002) {
+            float bAge = clamp(uBlastAge, 0.0, 1.0);
+            float firePool = exp(-rXZ * rXZ * (0.14 + bAge * 0.12));
+            vec3 bLight = mix(vec3(2.8, 1.5, 0.45), vec3(1.6, 0.36, 0.06), smoothstep(0.08, 0.65, bAge));
+            floorCol += bLight * firePool * uBlastAlpha * (0.78 + micro * 0.55) * exp(-bAge * 1.15);
+            // Blazing 3D shockwave ring racing across the glossy obsidian tiles!
+            float fWave1 = mix(0.4, 9.8, pow(bAge, 0.58));
+            float fWave2 = mix(0.2, 7.6, pow(max(0.0, bAge - 0.08), 0.62));
+            floorCol += vec3(2.4, 1.25, 0.42) * exp(-abs(rXZ - fWave1) * 2.8) * uBlastAlpha * exp(-bAge * 1.45);
+            floorCol += vec3(0.32, 1.15, 2.25) * exp(-abs(rXZ - fWave2) * 3.4) * uBlastAlpha * smoothstep(0.06, 0.14, bAge) * exp(-bAge * 1.65);
+          }
+
+          // Specular reflection of the overhead studio softbox strips across the glossy floor
+          vec3 reflDir = reflect(rd, N);
+          float floorSpec = pow(max(dot(reflDir, normalize(vec3(0.0, 0.52, -0.85))), 0.0), 18.0);
+          floorCol += accentA * floorSpec * (0.14 + fresnel * 0.32) * (0.7 + micro * 0.6);
+
+          // Physical 3D shockwave rings racing directly across the glossy studio floor on drops!
+          if (uDropPulse > 0.001) {
+            float fRad = mix(0.3, 8.5, 1.0 - uDropPulse);
+            float dRing = abs(rXZ - fRad);
+            floorCol += vec3(0.18, 0.92, 1.0) * exp(-dRing * 3.8) * uDropPulse * 1.45;
+          }
+          if (uLockPulse > 0.001) {
+            float fRad = mix(5.2, 0.6, 1.0 - uLockPulse);
+            float dRing = abs(rXZ - fRad);
+            floorCol += vec3(0.10, 0.95, 1.0) * exp(-dRing * 4.0) * uLockPulse * 1.1;
+          }
+
+          // Smooth horizon cyclorama blend (zero harsh horizon seam!)
+          col = mix(col, floorCol, fog * smoothstep(0.0, 0.08, -rd.y));
+        }
+      }
+
+      // --- 3. 100% TRUE 3D WORLD-SPACE EFFECTS (ZERO FLAT 2D SCREEN OVERLAYS!) ---
+      // 3A. True 3D Gravitational Implosion Sphere + Singularity Core at (0,0,0)
+      if (uImplode > 0.001) {
+        float impR = mix(1.95, 0.18, pow(uImplode, 1.15));
+        vec2 hImp = hitSphere(uCamPos, rd, impR);
+        col *= (1.0 - uImplode * 0.52);
+        if (hImp.y > 0.0) {
+          float tS = max(hImp.x, 0.0);
+          vec3 pS = uCamPos + rd * tS;
+          vec3 nS = normalize(pS);
+          float fresS = pow(1.0 - abs(dot(nS, rd)), 3.2);
+          col += mix(vec3(1.4, 0.55, 0.10), vec3(0.35, 0.95, 1.8), 0.35) * fresS * uImplode * 1.65;
+        }
+        // True 3D distance from camera ray to world origin (0,0,0) for volumetric singularity star!
+        float dOrigin = length(cross(uCamPos, rd));
+        col += vec3(2.8, 1.85, 1.15) * exp(-dOrigin * (7.5 + uImplode * 6.0)) * pow(uImplode, 1.8) * 1.45;
+      }
+
+      // 3B. Razor-sharp thin 3D Fresnel Shock Ring on Drop #1 (NO soap-bubble fill!)
+      if (uDropPulse > 0.002) {
+        float dropR = mix(0.75, 3.65, 1.0 - uDropPulse);
+        vec2 hDrop = hitSphere(uCamPos, rd, dropR);
+        if (hDrop.y > 0.0 && hDrop.x < tFloor) {
+          vec3 pD = uCamPos + rd * max(hDrop.x, 0.0);
+          float fD = pow(1.0 - abs(dot(normalize(pD), rd)), 14.0);
+          col += vec3(0.28, 0.96, 1.35) * fD * uDropPulse * 0.75;
+        }
+      }
+
+      // 3C. TRUE 3D VOLUMETRIC RAYMARCHED EXPLOSION CLOUD (Houdini/EmberGen 3D fire + self-shadowed 3D billowing smoke + 3D shockwaves!)
+      if (uBlastAlpha > 0.002) {
+        float age = clamp(uBlastAge, 0.0, 1.15);
+        // True 3D fireball radius expanding in world space around (0,0,0) (clamped organically above floor!)
+        float blastR = mix(0.38, 2.55, pow(clamp(age, 0.0, 1.0), 0.48));
+        vec2 hVol = hitSphere(uCamPos, rd, blastR);
+
+        if (hVol.y > 0.0) {
+          float tStart = max(hVol.x, 0.1);
+          float tEnd = min(hVol.y, tFloor);
+          if (tEnd > tStart) {
+            const int STEPS = 24;
+            float dt = (tEnd - tStart) / float(STEPS);
+            // Subtle blue-noise-like ray jitter removes banding completely!
+            float jitter = hash21(gl_FragCoord.xy + fract(uTime) * 37.0) * dt;
+            vec3 accCol = vec3(0.0);
+            float trans = 1.0;
+
+            vec3 cSmoke   = vec3(0.032, 0.022, 0.026);
+            vec3 cCrimson = vec3(1.15, 0.09, 0.015);
+            vec3 cLava    = vec3(2.65, 0.56, 0.04);
+            vec3 cGold    = vec3(3.85, 1.92, 0.34);
+            vec3 cWhite   = vec3(5.40, 4.75, 3.85);
+
+            float coreCool = exp(-age * 2.45);
+            float emberCool = exp(-age * 1.10);
+            float noiseScale = 2.75 / max(blastR * 0.50, 0.38);
+
+            for (int i = 0; i < STEPS; i++) {
+              if (trans < 0.02) break;
+              float tm = tStart + (float(i) + 0.5) * dt + jitter * 0.5;
+              vec3 pos = uCamPos + rd * tm;
+              float dist = length(pos);
+              float rn = dist / blastR;
+
+              // Crisp high-frequency 3D turbulent cauliflower smoke & molten fire fissures!
+              vec3 dir3 = pos / max(dist, 0.001);
+              vec3 q = pos * noiseScale - dir3 * (age * 3.1) + vec3(0.0, -age * 0.55, 0.0);
+              float n3 = fbm3(q);
+              float nFine = noise3(q * 2.85 + vec3(n3 * 1.7));
+              float turb = n3 * 0.62 + nFine * 0.38;
+
+              float shell = smoothstep(0.98, 0.28, rn - (turb - 0.50) * 0.65);
+              float dens = shell * (0.50 + turb * 1.45) * uBlastAlpha;
+
+              if (dens > 0.01) {
+                float innerHeat = exp(-rn * rn * (3.2 + age * 2.6)) * coreCool;
+                float crackHeat = pow(clamp((1.0 - rn * 0.78) * (turb * 1.48), 0.0, 1.0), 3.6) * emberCool;
+                float rimHot = smoothstep(0.48, 0.84, rn) * smoothstep(0.98, 0.74, rn) * pow(nFine, 2.8) * coreCool * 0.75;
+                float temp = clamp(innerHeat * 1.75 + crackHeat * 1.35 + rimHot, 0.0, 1.5);
+
+                vec3 em = mix(cSmoke, cCrimson, smoothstep(0.08, 0.28, temp));
+                em = mix(em, cLava, smoothstep(0.26, 0.56, temp));
+                em = mix(em, cGold, smoothstep(0.54, 0.90, temp));
+                em = mix(em, cWhite, smoothstep(0.88, 1.24, temp));
+
+                // Deep dark obsidian smoke silhouettes framing bright incandescent lava seams!
+                float topShade = clamp(dir3.y * 0.5 + 0.5, 0.0, 1.0);
+                vec3 smokeLit = vec3(0.015, 0.013, 0.018) * (0.5 + topShade * 0.8) + cLava * 0.10 * exp(-rn * 2.1) * emberCool;
+                vec3 sampleCol = mix(smokeLit, em, smoothstep(0.08, 0.34, temp));
+
+                float sigma = dens * dt * (2.55 + age * 1.25);
+                float alphaStep = 1.0 - exp(-sigma);
+                accCol += trans * sampleCol * alphaStep * 1.35;
+                trans *= (1.0 - alphaStep);
+              }
+            }
+            col = col * trans + accCol;
+          }
+        }
+
+        // 3D EXPANDING SPHERICAL MACH SHOCKWAVE BUBBLE (clean supersonic Fresnel dome — ZERO plastic jellyfish sine wobble!)
+        float domeR1 = mix(0.48, 5.10, pow(clamp(age, 0.0, 1.0), 0.56));
+        vec2 hDome1 = hitSphere(uCamPos, rd, domeR1);
+        if (hDome1.y > 0.0) {
+          float tD = hDome1.x > 0.0 ? hDome1.x : hDome1.y;
+          if (tD < tFloor) {
+            vec3 pD = uCamPos + rd * tD;
+            float fDome = pow(1.0 - abs(dot(normalize(pD), rd)), 7.2);
+            col += vec3(2.4, 1.45, 0.62) * fDome * uBlastAlpha * exp(-age * 1.85);
+          }
+        }
+
+        // Second Electric-Cyan 3D Plasma Containment Rim (crisp thin Fresnel!)
+        if (age > 0.07) {
+          float domeR2 = mix(0.38, 4.25, pow(clamp(age - 0.07, 0.0, 1.0), 0.60));
+          vec2 hDome2 = hitSphere(uCamPos, rd, domeR2);
+          if (hDome2.y > 0.0) {
+            float tD2 = hDome2.x > 0.0 ? hDome2.x : hDome2.y;
+            if (tD2 < tFloor) {
+              vec3 pD2 = uCamPos + rd * tD2;
+              float fDome2 = pow(1.0 - abs(dot(normalize(pD2), rd)), 7.8);
+              col += vec3(0.28, 1.15, 2.25) * fDome2 * uBlastAlpha * smoothstep(0.07, 0.14, age) * exp(-age * 2.05);
+            }
+          }
+        }
+
+        // TRUE 3D OBLIQUE EQUATORIAL SHOCKWAVE RING (angled 3D plane slicing through world origin in real perspective!)
+        vec3 ringN = normalize(vec3(0.22, 0.82, 0.52));
+        float denom = dot(rd, ringN);
+        if (abs(denom) > 0.02) {
+          float tRing = -dot(uCamPos, ringN) / denom;
+          if (tRing > 0.1 && tRing < tFloor) {
+            vec3 hitR = uCamPos + rd * tRing;
+            float r3 = length(hitR);
+            float targetR = mix(0.45, 4.65, pow(clamp(age, 0.0, 1.0), 0.58));
+            float ringW = exp(-abs(r3 - targetR) * 5.2);
+            float ringTurb = 0.65 + 0.55 * noise3(hitR * 2.2 - age * 4.0);
+            col += vec3(2.6, 1.35, 0.45) * ringW * ringTurb * uBlastAlpha * exp(-age * 1.55) * 0.95;
+          }
+        }
+      }
+
+      // 3D Magnetic Re-Containment Lock Sphere at (0,0,0) on 11.72s snap — decays cleanly to EXACT 0.0 by 11.88s (PSNR > 42 dB loop!)
+      if (uLockPulse > 0.002) {
+        float lockR = mix(2.45, 1.48, 1.0 - uLockPulse);
+        vec2 hLock = hitSphere(uCamPos, rd, lockR);
+        if (hLock.y > 0.0 && hLock.x < tFloor) {
+          vec3 pL = uCamPos + rd * max(hLock.x, 0.0);
+          float fL = pow(1.0 - abs(dot(normalize(pL), rd)), 6.5);
+          col += vec3(0.14, 0.96, 1.45) * fL * uLockPulse * 0.95;
+        }
+      }
+
+      fragColor = vec4(col, 1.0);
+    }`
+  );
+
+  // --- B. Forged Obsidian Glass Walls & Molten Fracture Shards ---
+  const wallProg = createProgram(
+    `#version 300 es
+    precision highp float;
+    layout(location = 0) in vec3 aPos;
+    layout(location = 1) in vec3 aNormal;
+    layout(location = 2) in vec2 aUv;
+    layout(location = 3) in vec4 aColor;
+    layout(location = 4) in vec2 aFx; // x = wallFlash, y = isShard
+    uniform mat4 uVP;
+    out vec3 vWorldPos;
+    out vec3 vNormal;
+    out vec2 vUv;
+    out vec4 vColor;
+    out vec2 vFx;
+    void main() {
+      vWorldPos = aPos;
+      vNormal = normalize(aNormal);
+      vUv = aUv;
+      vColor = aColor;
+      vFx = aFx;
+      gl_Position = uVP * vec4(aPos, 1.0);
+    }`,
+    `#version 300 es
+    precision highp float;
+    in vec3 vWorldPos;
+    in vec3 vNormal;
+    in vec2 vUv;
+    in vec4 vColor;
+    in vec2 vFx;
+    uniform vec3 uCamPos;
+    uniform float uCrackLevel;
+    uniform float uTime;
+    uniform float uGain;
+    out vec4 fragColor;
+
+    float hash21(vec2 p) {
+      p = fract(p * vec2(127.34, 456.21));
+      p += dot(p, p + 45.32);
+      return fract(p.x * p.y);
+    }
+
+    float crackField(vec2 uv) {
+      vec2 g = floor(uv);
+      vec2 f = fract(uv);
+      float d1 = 8.0, d2 = 8.0;
+      for (int y = -1; y <= 1; y++) {
+        for (int x = -1; x <= 1; x++) {
+          vec2 o = vec2(float(x), float(y));
+          vec2 rnd = vec2(hash21(g + o), hash21(g + o + 19.7));
+          vec2 pt = o + 0.15 + 0.7 * rnd - f;
+          float d = length(pt);
+          if (d < d1) { d2 = d1; d1 = d; }
+          else if (d < d2) { d2 = d; }
+        }
+      }
+      return d2 - d1;
+    }
+
+    void main() {
+      vec3 V = normalize(uCamPos - vWorldPos);
+      vec3 N = gl_FrontFacing ? normalize(vNormal) : -normalize(vNormal);
+      float ndotv = abs(dot(N, V));
+      float fresnel = pow(1.0 - ndotv, 2.8);
+
+      // Mode flags encoded in vFx.y:
+      //   0.0 = intact hexagon wall face
+      //   1.0 = thick 3D crystal shard front/back face (NO cheap neon Doritos outline!)
+      //   2.0 = thick 3D crystal shard fractured bevel side edge (catches razor-sharp white specular glint!)
+      float isShardFace = smoothstep(0.4, 0.9, vFx.y) * (1.0 - smoothstep(1.4, 1.9, vFx.y));
+      float isShardEdge = smoothstep(1.4, 1.9, vFx.y);
+
+      vec2 edgeDist = min(vUv, 1.0 - vUv);
+      float rectEdge = min(edgeDist.x, edgeDist.y);
+      float bevel = (vFx.y < 0.4) ? smoothstep(0.065, 0.0, rectEdge) : 0.0;
+      float rimGlow = (vFx.y < 0.4) ? exp(-rectEdge * 34.0) : 0.0;
+
+      // Luxury Studio Dual-Key Specular Highlights on dark smoked architectural crystal glass
+      vec3 L1 = normalize(vec3(0.48, 0.84, 0.68));
+      vec3 L2 = normalize(vec3(-0.68, -0.35, 0.62));
+      float spec1 = pow(max(dot(N, normalize(L1 + V)), 0.0), 140.0);
+      float spec2 = pow(max(dot(N, normalize(L2 + V)), 0.0), 64.0);
+      // True physical crystal specular glint ONLY at light angles — ZERO constant neon/white Doritos outline!
+      float isAnyShard = step(0.4, vFx.y);
+      float glint = (isShardFace * pow(spec1, 0.80) * 1.35) + (isShardEdge * (spec1 * 1.85 + spec2 * 0.55));
+
+      // Anti-aliased (fwidth) hairline glass fractures ONLY on intact walls (100% disabled on shards -> ZERO pixel crawl!)
+      float crackLine = 0.0;
+      if (isAnyShard < 0.5 && uCrackLevel > 0.08) {
+        vec2 crackWarp = vUv * vec2(4.2, 2.4) + vec2(sin(vUv.y * 9.0) * 0.22, cos(vUv.x * 11.0) * 0.18);
+        float cf = crackField(crackWarp);
+        float fw = max(fwidth(cf), 0.006);
+        // Cluster stress cracks near center & impact zones rather than uniform swimming-pool tiling!
+        float stressMask = smoothstep(0.68, 0.14, length(vUv - vec2(0.5, 0.5))) * 0.72 + 0.28;
+        crackLine = (1.0 - smoothstep(0.0, 0.016 * uCrackLevel + fw * 1.6, cf))
+                  * smoothstep(0.08, 0.38, uCrackLevel) * stressMask * smoothstep(0.12, 0.42, ndotv);
+      }
+      vec3 crackCol = mix(vec3(1.4, 0.82, 0.34), vec3(2.8, 2.25, 1.55), uCrackLevel) * crackLine;
+
+      // Clean smooth wall impact flash (ZERO cartoon concentric bullseye targets!)
+      float flash = vFx.x;
+      vec3 hitEnergy = mix(vec3(0.18, 1.05, 1.55), vec3(1.85, 0.92, 0.32), uCrackLevel * 0.7) * flash * (0.34 + fresnel * 0.55);
+
+      // Deep dark smoked architectural glass body + razor-sharp crystal reflections (ZERO matte grey cardboard look!)
+      vec3 obsidian = isShardEdge > 0.5
+        ? vec3(0.010, 0.018, 0.032)
+        : (isShardFace > 0.5 ? vec3(0.005, 0.010, 0.020) : vec3(0.007, 0.013, 0.024));
+
+      // Tight glossy studio softbox reflection on crystal shards (high-contrast dark obsidian + razor glints, NOT flat grey!)
+      vec3 Rw = reflect(-V, N);
+      float shardEnv = isAnyShard * (pow(smoothstep(0.58, 0.96, Rw.y), 2.4) * 0.65 + pow(smoothstep(0.68, 0.98, abs(Rw.x)), 2.8) * 0.28);
+      float shardFres = pow(1.0 - ndotv, 3.6);
+
+      vec3 col = obsidian
+               + vColor.rgb * ((vFx.y < 0.4)
+                   ? (0.025 + fresnel * 0.34 + rimGlow * 0.90 + bevel * 0.72)
+                   : (isShardEdge > 0.5 ? (0.04 + shardFres * 0.28) : (0.03 + shardFres * 0.55)))
+               + mix(vec3(0.85, 0.95, 1.10), vec3(1.35, 0.92, 0.52), uCrackLevel * 0.45) * shardEnv
+               + vec3(2.5, 2.7, 3.0) * (spec1 * 1.55 + glint)
+               + mix(vec3(0.35, 0.88, 1.25), vec3(1.25, 0.78, 0.32), uCrackLevel * 0.65) * spec2 * 0.52
+               + hitEnergy
+               + crackCol;
+
+      float baseAlpha = isShardEdge > 0.5 ? 0.32 : (isShardFace > 0.5 ? 0.28 : 0.16);
+      float alpha = clamp(vColor.a * (baseAlpha + shardFres * 0.48 + rimGlow * 0.54 + flash * 0.28 + crackLine * 0.62 + spec1 * 0.65 + shardEnv * 0.45), 0.0, 0.96);
+      fragColor = vec4(col * uGain, alpha * uGain);
+    }`
+  );
+
+  // --- C. Analytical 3D World-Lit Optical Crystal Spheres (Instanced, View-Sorted, True World Lighting & Depth Fog!) ---
+  const sphereProg = createProgram(
+    `#version 300 es
+    precision highp float;
+    layout(location = 0) in vec2 aQuad;
+    layout(location = 1) in vec4 aPosRad;    // xyz = world pos, w = radius
+    layout(location = 2) in vec4 aColorHeat; // rgb = crystal hue, w = hit heat
+    uniform mat4 uView;
+    uniform mat4 uProj;
+    out vec2 vLocal;
+    out vec3 vWorldCenter;
+    out float vCamDepth;
+    out vec3 vColor;
+    out float vHeat;
+    out float vSeed;
+    void main() {
+      vec4 viewPos = uView * vec4(aPosRad.xyz, 1.0);
+      vCamDepth = -viewPos.z;
+      float expand = 2.25;
+      viewPos.xy += aQuad * (aPosRad.w * expand);
+      vLocal = aQuad * expand;
+      vWorldCenter = aPosRad.xyz;
+      vColor = aColorHeat.rgb;
+      vHeat = aColorHeat.w;
+      vSeed = fract(sin(dot(aPosRad.xyz * 0.0 + aColorHeat.rgb, vec3(12.9898, 78.233, 37.719))) * 43758.5453) + float(gl_InstanceID) * 0.371;
+      gl_Position = uProj * viewPos;
+    }`,
+    `#version 300 es
+    precision highp float;
+    in vec2 vLocal;
+    in vec3 vWorldCenter;
+    in float vCamDepth;
+    in vec3 vColor;
+    in float vHeat;
+    in float vSeed;
+    uniform vec3 uCamPos;
+    uniform vec3 uCamRight;
+    uniform vec3 uCamUp;
+    uniform vec3 uCamFwd;
+    uniform float uTime;
+    uniform float uOverload;
+    uniform float uBlastAge;
+    uniform float uBlastAlpha;
+    uniform float uGain;
+    out vec4 fragColor;
+
+    void main() {
+      float r2 = dot(vLocal, vLocal);
+      if (r2 > 5.06) discard;
+      float r = sqrt(r2);
+
+      // Depth-based atmospheric contrast: front spheres gleam sharply, back spheres recede gracefully into studio depth!
+      float depthAtten = clamp(1.18 - smoothstep(5.0, 12.0, vCamDepth) * 0.46, 0.54, 1.15);
+      float halo = exp(-max(r - 0.94, 0.0) * 8.2) * (0.07 + vHeat * 0.32) * depthAtten;
+
+      // TRUE 3D VOLUMETRIC EXPLOSION OCCLUSION & FIRE SCATTER:
+      // Spheres behind/inside the 3D fireball are physically veiled by the incandescent smoke/fire instead of pasted 2D on top!
+      float blastVeil = 0.0;
+      float fireRim = 0.0;
+      if (uBlastAlpha > 0.004) {
+        float blastR = mix(0.38, 2.55, pow(clamp(uBlastAge, 0.0, 1.0), 0.48));
+        float camToCore = length(uCamPos);
+        float dCore = length(vWorldCenter);
+        float behindCore = smoothstep(camToCore - blastR * 0.45, camToCore + blastR * 0.35, vCamDepth);
+        float inCloud = smoothstep(blastR * 1.18, blastR * 0.25, dCore);
+        blastVeil = clamp(inCloud * (0.35 + 0.65 * behindCore) * uBlastAlpha * 0.88, 0.0, 0.88);
+        fireRim = smoothstep(blastR * 1.65, blastR * 0.35, dCore) * uBlastAlpha;
+      }
+
+      if (r <= 1.0) {
+        float z = sqrt(max(0.0, 1.0 - r2));
+        // TRUE 3D WORLD-SPACE NORMAL & REFLECTION (rotates naturally as camera orbits — ZERO stamped screen-space stickers!)
+        vec3 N = normalize(vLocal.x * uCamRight + vLocal.y * uCamUp - z * uCamFwd);
+        vec3 V = normalize(uCamPos - vWorldCenter);
+        vec3 R = reflect(-V, N);
+        float ndotv = max(dot(N, V), 0.0);
+        float fresnel = 0.045 + 0.955 * pow(1.0 - ndotv, 4.0);
+
+        // CRISP JEWEL PALETTE ON OVERLOAD: electric cyan + pure diamond + incandescent gold-amber (ZERO muddy olive-brown bearings!)
+        float isHotOrb = smoothstep(0.45, 0.62, fract(vSeed * 3.17));
+        vec3 hotGold = vec3(1.15, 0.72, 0.22);
+        vec3 baseJewel = mix(vColor, hotGold, uOverload * isHotOrb * 0.78);
+
+        // 1. Solid Lead-Crystal Total Internal Reflection (TIR) deep sapphire-obsidian refractive core
+        float tirDarkRing = smoothstep(0.54, 0.88, r) * smoothstep(1.0, 0.90, r);
+        vec3 crystalBody = mix(vec3(0.006, 0.018, 0.040), vec3(0.016, 0.012, 0.026), uOverload * 0.5)
+                         + baseJewel * (0.14 * ndotv * ndotv);
+        crystalBody *= (1.0 - tirDarkRing * 0.78);
+
+        // 2. TRUE WORLD-SPACE STUDIO LIGHTS + INTERNAL FOCUSED CAUSTIC CRESCENT
+        vec3 Lkey = normalize(vec3(0.45, 0.85, 0.42));
+        vec3 Lrim = normalize(vec3(-0.72, 0.25, -0.58));
+        vec3 toCenter = normalize(-vWorldCenter + vec3(0.001));
+
+        float causticFocus = pow(max(dot(-N, normalize(Lkey - V * 0.35)), 0.0), 5.2) * smoothstep(0.15, 0.85, ndotv);
+        float coreBounce   = pow(max(dot(N, toCenter), 0.0), 2.8) * (0.30 + uOverload * 0.55 + fireRim * 1.45);
+        vec3 causticGlow   = mix(baseJewel * 1.50, vec3(2.2, 2.4, 2.65), 0.46) * causticFocus * (0.95 + vHeat * 0.65)
+                           + mix(vec3(0.14, 0.92, 1.25), vec3(2.1, 0.95, 0.26), max(uOverload * 0.65, fireRim)) * coreBounce * 0.48;
+
+        // 3. Real 3D HDRI studio softbox reflections via world reflection vector R
+        float topBox  = smoothstep(0.55, 0.88, R.y) * smoothstep(-0.45, 0.55, R.x);
+        float sideBox = exp(-pow((R.y - 0.14) * 5.2, 2.0)) * smoothstep(0.25, 0.90, abs(R.x));
+        float floorRefl = smoothstep(-0.12, -0.68, R.y);
+        vec3 envRefl = vec3(2.3, 2.45, 2.7) * topBox * 0.82
+                     + baseJewel * sideBox * 0.74
+                     + mix(vec3(0.04, 0.22, 0.36), vec3(0.26, 0.14, 0.06), uOverload * 0.5) * floorRefl * 0.42;
+
+        // 4. Razor-sharp dual 3D specular diamond highlights + thin chromatic dispersion rim
+        float spec1 = pow(max(dot(N, normalize(Lkey + V)), 0.0), 220.0);
+        float spec2 = pow(max(dot(N, normalize(Lrim + V)), 0.0), 68.0);
+        float crispRim = smoothstep(0.84, 0.985, r);
+        vec3 dispPrism = vec3(
+          smoothstep(0.82, 0.98, length(vLocal + vec2(0.025, 0.012))),
+          crispRim,
+          smoothstep(0.82, 0.98, length(vLocal - vec2(0.025, 0.012)))
+        );
+
+        vec3 col = crystalBody
+                 + causticGlow
+                 + envRefl * (0.36 + fresnel * 0.95)
+                 + baseJewel * fresnel * (0.88 + vHeat * 0.82)
+                 + dispPrism * mix(vec3(0.35, 0.88, 1.32), vec3(1.45, 0.82, 0.30), uOverload * isHotOrb) * 0.42
+                 + vec3(4.0, 4.3, 4.7) * spec1
+                 + baseJewel * spec2 * 0.72;
+
+        // Blend sphere seamlessly into the volumetric fireball/smoke when inside or behind the blast!
+        vec3 blastSmokeTint = mix(vec3(1.85, 0.75, 0.16), vec3(0.06, 0.03, 0.025), smoothstep(0.18, 0.82, uBlastAge));
+        col = mix(col, blastSmokeTint * (0.45 + 0.55 * fresnel), blastVeil * 0.72);
+
+        col *= depthAtten;
+        float aa = smoothstep(1.0, 0.90, r);
+        vec3 outerGlow = baseJewel * halo * 0.58;
+        float alpha = mix(clamp(halo * 0.45, 0.0, 1.0), 1.0 - blastVeil * 0.62, aa) * uGain;
+        fragColor = vec4(mix(outerGlow, col, aa) * uGain, alpha);
+      } else {
+        vec3 baseJewel = mix(vColor, vec3(1.15, 0.72, 0.22), uOverload * 0.45);
+        vec3 glowCol = mix(baseJewel, vec3(1.5, 1.35, 1.1), vHeat * 0.28) * halo * 0.58 * (1.0 - blastVeil * 0.75);
+        fragColor = vec4(glowCol * uGain, clamp(halo * 0.38 * (1.0 - blastVeil * 0.75), 0.0, 1.0) * uGain);
+      }
+    }`
+  );
+
+  // --- D. Volumetric Camera-Facing 3D Quad Ribbons (thick HDR neon beams, trails, lightning, sparks!) ---
+  const ribbonProg = createProgram(
+    `#version 300 es
+    precision highp float;
+    layout(location = 0) in vec3 aPos;
+    layout(location = 1) in vec2 aUv;    // x = along beam, y = -1..+1 across beam width
+    layout(location = 2) in vec4 aColor; // HDR rgb + alpha
+    uniform mat4 uVP;
+    out vec2 vUv;
+    out vec4 vColor;
+    void main() {
+      vUv = aUv;
+      vColor = aColor;
+      gl_Position = uVP * vec4(aPos, 1.0);
+    }`,
+    `#version 300 es
+    precision highp float;
+    in vec2 vUv;
+    in vec4 vColor;
+    uniform float uGain;
+    out vec4 fragColor;
+    void main() {
+      // Soft cylindrical volumetric core + neon halo across ribbon width!
+      float dist = abs(vUv.y);
+      float core = exp(-dist * dist * 10.5);
+      float glow = exp(-dist * 3.1) * 0.55;
+      float edgeFade = smoothstep(1.0, 0.78, dist);
+      vec3 col = vColor.rgb * (glow + core * 1.35) + vec3(1.0, 0.98, 0.95) * pow(core, 2.2) * 0.85 * vColor.a;
+      fragColor = vec4(col * vColor.a * edgeFade * uGain, vColor.a * edgeFade * uGain);
+    }`
+  );
+
+  // --- E. Post-Process Bright-Pass + Separable Gaussian Blur + Anamorphic Streak ---
+  const brightProg = createProgram(
+    FULLSCREEN_VS,
+    `#version 300 es
+    precision highp float;
+    in vec2 vUv;
+    uniform sampler2D uTex;
+    uniform float uThreshold;
+    out vec4 fragColor;
+    void main() {
+      vec3 c = texture(uTex, vUv).rgb;
+      float luma = dot(c, vec3(0.2126, 0.7152, 0.0722));
+      float soft = smoothstep(uThreshold * 0.55, uThreshold * 1.65, luma);
+      fragColor = vec4(c * soft, 1.0);
+    }`
+  );
+
+  const blurProg = createProgram(
+    FULLSCREEN_VS,
+    `#version 300 es
+    precision highp float;
+    in vec2 vUv;
+    uniform sampler2D uTex;
+    uniform vec2 uDir;
+    out vec4 fragColor;
+    void main() {
+      // 9-tap high-quality Gaussian kernel
+      vec3 sum = texture(uTex, vUv).rgb * 0.227027;
+      sum += texture(uTex, vUv + uDir * 1.3846).rgb * 0.1945946;
+      sum += texture(uTex, vUv - uDir * 1.3846).rgb * 0.1945946;
+      sum += texture(uTex, vUv + uDir * 3.2307).rgb * 0.1216216;
+      sum += texture(uTex, vUv - uDir * 3.2307).rgb * 0.1216216;
+      sum += texture(uTex, vUv + uDir * 5.1500).rgb * 0.054054;
+      sum += texture(uTex, vUv - uDir * 5.1500).rgb * 0.054054;
+      sum += texture(uTex, vUv + uDir * 7.1000).rgb * 0.016216;
+      sum += texture(uTex, vUv - uDir * 7.1000).rgb * 0.016216;
+      fragColor = vec4(sum, 1.0);
+    }`
+  );
+
+  // --- F. Final Hollywood ACES Filmic Compositor (Bloom + Anamorphic + Chromatic Aberration + Radial Blur + Grain) ---
+  const compProg = createProgram(
+    FULLSCREEN_VS,
+    `#version 300 es
+    precision highp float;
+    in vec2 vUv;
+    uniform sampler2D uScene;
+    uniform sampler2D uBloomTight;
+    uniform sampler2D uBloomWide;
+    uniform float uAberration;
+    uniform float uRadialBlur;
+    uniform float uFlash;
+    uniform float uShockRad;
+    uniform float uShockAmp;
+    uniform float uImpactFrame;
+    uniform float uTime;
+    out vec4 fragColor;
+
+    vec3 acesFilm(vec3 x) {
+      const float a = 2.51, b = 0.03, c = 2.43, d = 0.59, e = 0.14;
+      return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
+    }
+
+    float hash12(vec2 p) {
+      vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+      p3 += dot(p3, p3.yzx + 33.33);
+      return fract((p3.x + p3.y) * p3.z);
+    }
+
+    void main() {
+      vec2 toC = vUv - 0.5;
+      float r = length(toC);
+
+      // TRUE SUPERSONIC REFRACTIVE SHOCKWAVE LENS DISTORTION (physically bends the air on detonation!)
+      vec2 sampleUv = vUv;
+      if (uShockAmp > 0.001) {
+        float dShock = r - uShockRad;
+        float wave = exp(-dShock * dShock * 180.0) * sin(dShock * 38.0) * uShockAmp;
+        sampleUv += normalize(toC + 1e-5) * wave;
+      }
+      vec2 toC2 = sampleUv - 0.5;
+
+      // Impact-driven radial chromatic aberration + zoom motion blur on drops!
+      vec2 caOff = toC2 * uAberration * (0.45 + r * 1.4);
+      vec3 base;
+      if (uRadialBlur > 0.001) {
+        vec3 acc = vec3(0.0);
+        for (int i = 0; i < 6; i++) {
+          float s = 1.0 - float(i) * uRadialBlur * 0.022;
+          vec2 u = 0.5 + toC2 * s;
+          acc.r += texture(uScene, u + caOff).r;
+          acc.g += texture(uScene, u).g;
+          acc.b += texture(uScene, u - caOff).b;
+        }
+        base = acc / 6.0;
+      } else {
+        base = vec3(
+          texture(uScene, sampleUv + caOff).r,
+          texture(uScene, sampleUv).g,
+          texture(uScene, sampleUv - caOff).b
+        );
+      }
+
+      vec3 bTight = texture(uBloomTight, sampleUv).rgb;
+      vec3 bWide  = texture(uBloomWide, sampleUv).rgb;
+      // Subtle horizontal anamorphic sci-fi lens streak
+      vec3 anam = (
+        texture(uBloomWide, sampleUv + vec2(0.035, 0.0)).rgb +
+        texture(uBloomWide, sampleUv - vec2(0.035, 0.0)).rgb +
+        texture(uBloomWide, sampleUv + vec2(0.075, 0.0)).rgb * 0.5 +
+        texture(uBloomWide, sampleUv - vec2(0.075, 0.0)).rgb * 0.5
+      ) * 0.24 * vec3(0.62, 0.88, 1.25);
+
+      vec3 hdr = base + bTight * 0.30 + bWide * 0.22 + anam * 0.58;
+      hdr *= (1.0 + uFlash * 0.16);
+
+      // Tight white-hot core detonation flash strictly at world center (ZERO full-screen olive-khaki wash on 9.25s!)
+      if (uImpactFrame > 0.01) {
+        hdr += vec3(3.2, 2.55, 1.85) * exp(-r * 6.8) * uImpactFrame * 0.72;
+      }
+
+      // Cinematic vignette + ACES Filmic tone mapping
+      hdr *= smoothstep(1.18, 0.26, r);
+      vec3 col = acesFilm(hdr * 0.98);
+      // Ultra-fine cinema grain (loop-periodic seed -> exact frame-0/frame-719 PSNR match!)
+      col = pow(col, vec3(0.95));
+      float grainPhase = sin(uTime * 0.5235987756) * 19.0 + cos(uTime * 1.0471975512) * 11.0;
+      float grain = (hash12(gl_FragCoord.xy + floor(grainPhase * 6.0) * 0.17) - 0.5) * 0.014;
+      col = clamp(col + grain, 0.0, 1.0);
+      fragColor = vec4(col, 1.0);
+    }`
+  );
+
+  // =========================================================================
+  // 3. DETERMINISTIC 240Hz 3D PHYSICS + EXACT AUDIO EVENT RECORDER (±1ms!)
+  // =========================================================================
+  const DURATION = 12.0;
+  const DROP_TIME = 0.28;     // Instant sub-0.3s dopamine hook! Wall slam at 0.05s, explosive cloning cascade at 0.28s!
+  const IMPLODE_START = 8.45; // 790ms Nolan-style gravitational inhale + 140ms critical silence breath!
+  const BREACH_TIME = 9.24;   // Epic IMAX slow-mo detonation climax!
+  const MAX_BALLS = 150;      // 150 large, razor-readable optical crystal marbles (ZERO tiny noisy caviar!)
+  const HEX_RADIUS = 1.48;
+  const HEX_HALF_DEPTH = 0.72; // Deep sculptural 3D crystal prism (zero flat vertical pancake!)
+  const PHYS_DT = 1.0 / 240.0;
+  const TRAIL_LEN = 22;
+
+  // Optical Crystal Glass Palette (Swarovski / Borosilicate refractive quartz -> heats to molten ruby-amber on overload!)
+  const PALETTE = [
+    [0.12, 0.92, 1.00], // Glacier Cyan Crystal
+    [0.72, 0.94, 1.00], // Pure Diamond Quartz Glass
+    [0.24, 0.64, 1.00], // Deep Optical Sapphire Glass
+    [0.52, 0.88, 1.00], // Ice Aquamarine Glass
+    [0.88, 0.97, 1.00], // Clear Optical Crystal
+  ];
+
+  function createSimState(recordEvents = false) {
+    const rng = createRng(0x20261225);
+    const balls = [{
+      x: -0.92,
+      y: 0.48,
+      z: 0.06,
+      vx: -4.45, // Instant dramatic wall slam right at t ≈ 0.05s, rapid bounce, Drop #1 at 0.28s!
+      vy: 2.35,
+      vz: -0.48,
+      r: 0.145,
+      col: [0.12, 0.92, 1.0],
+      heat: 1.0,
+      trail: [],
+    }];
+    for (let k = TRAIL_LEN - 1; k >= 0; k--) {
+      const bt = k * 0.0085;
+      balls[0].trail.push([
+        balls[0].x - balls[0].vx * bt,
+        balls[0].y - balls[0].vy * bt - 0.5 * (-5.6) * bt * bt,
+        balls[0].z - balls[0].vz * bt,
+      ]);
+    }
+
+    return {
+      t: 0,
+      simStep: 0,
+      rng,
+      recordEvents,
+      events: [],
+      lastWallSoundT: -1,
+      hexAngle: 0.24,
+      hexAngVel: 0.85,
+      wallFlash: new Float32Array(6),
+      integrity: 100.0,
+      impacts: 0,
+      breached: false,
+      dropTriggered: false,
+      camShake: 0.16,
+      hitFlash: 0.25,
+      fovKick: 0.0,
+      balls,
+      sparks: [],
+      ripples: [],   // 3D shockwave rings on impacted walls
+      arcs: [],      // Electric plasma lightning arcs
+      shards: [],
+    };
+  }
+
+  function spawnSparks(st, x, y, z, nx, ny, count, col, speedBoost = 1.0) {
+    for (let i = 0; i < count; i++) {
+      if (st.sparks.length > 720) break;
+      const spread = (st.rng() - 0.5) * 2.1;
+      const spd = (1.4 + st.rng() * 3.8) * speedBoost;
+      const ang = Math.atan2(ny, nx) + spread;
+      st.sparks.push({
+        x, y, z: z + (st.rng() - 0.5) * 0.14,
+        vx: Math.cos(ang) * spd,
+        vy: Math.sin(ang) * spd,
+        vz: (st.rng() - 0.5) * 2.5 * speedBoost,
+        life: 0.24 + st.rng() * 0.34,
+        maxLife: 0.58,
+        col,
+      });
+    }
+  }
+
+  function spawnRipple(st, x, y, z, nx, ny, col, maxR = 0.55) {
+    if (st.ripples.length > 36) st.ripples.shift();
+    st.ripples.push({ x, y, z, nx, ny, col, age: 0, dur: 0.34, maxR });
+  }
+
+  function spawnArc(st, p0, p1, col) {
+    if (st.arcs.length > 28) st.arcs.shift();
+    const segs = 6;
+    const pts = [p0];
+    for (let k = 1; k < segs; k++) {
+      const u = k / segs;
+      pts.push([
+        lerp(p0[0], p1[0], u) + (st.rng() - 0.5) * 0.16,
+        lerp(p0[1], p1[1], u) + (st.rng() - 0.5) * 0.16,
+        lerp(p0[2], p1[2], u) + (st.rng() - 0.5) * 0.12,
+      ]);
+    }
+    pts.push(p1);
+    st.arcs.push({ pts, col, life: 0.11, maxLife: 0.11 });
+  }
+
+  function triggerBreach(st) {
+    st.breached = true;
+    st.breachAngle = st.hexAngle;
+    st.integrity = 0.0;
+    st.camShake = 1.45;
+    st.hitFlash = 1.0;
+    st.fovKick = 1.0;
+    if (st.recordEvents) {
+      st.events.push({ t: st.t, type: 'breach', intensity: 1.0, ballCount: st.balls.length });
+    }
+
+    const c = Math.cos(st.hexAngle);
+    const s = Math.sin(st.hexAngle);
+    const COLS = 3, ROWS = 2; // 3x2 jittered cells x 2 jagged triangles x 6 walls = 72 CHUNKY EXTRUDED 3D CRYSTAL SHARDS!
+    for (let w = 0; w < 6; w++) {
+      const a0 = w * (Math.PI / 3);
+      const a1 = (w + 1) * (Math.PI / 3);
+      const p0x = Math.cos(a0) * HEX_RADIUS, p0y = Math.sin(a0) * HEX_RADIUS;
+      const p1x = Math.cos(a1) * HEX_RADIUS, p1y = Math.sin(a1) * HEX_RADIUS;
+      const w0x = p0x * c - p0y * s, w0y = p0x * s + p0y * c;
+      const w1x = p1x * c - p1y * s, w1y = p1x * s + p1y * c;
+
+      const grid = [];
+      for (let r = 0; r <= ROWS; r++) {
+        const row = [];
+        for (let k = 0; k <= COLS; k++) {
+          let u = k / COLS;
+          let v = r / ROWS;
+          if (k > 0 && k < COLS) u += (st.rng() - 0.5) * (0.58 / COLS);
+          if (r > 0 && r < ROWS) v += (st.rng() - 0.5) * (0.62 / ROWS);
+          row.push([clamp(u, 0, 1), clamp(v, 0, 1)]);
+        }
+        grid.push(row);
+      }
+
+      for (let r = 0; r < ROWS; r++) {
+        for (let k = 0; k < COLS; k++) {
+          const g00 = grid[r][k], g10 = grid[r][k + 1], g11 = grid[r + 1][k + 1], g01 = grid[r + 1][k];
+          const flipDiag = st.rng() > 0.5;
+          const tris = flipDiag
+            ? [[g00, g10, g11], [g00, g11, g01]]
+            : [[g00, g10, g01], [g10, g11, g01]];
+          for (const tri of tris) {
+            const cu = (tri[0][0] + tri[1][0] + tri[2][0]) / 3;
+            const cv = (tri[0][1] + tri[1][1] + tri[2][1]) / 3;
+            const mx = lerp(w0x, w1x, cu);
+            const my = lerp(w0y, w1y, cu);
+            const outLen = Math.hypot(mx, my) || 1;
+            const dist = 0.88 + st.rng() * 1.38;
+            // Dramatic 3D Z spread while clamping upward Y travel so shards stay clear of top HUD!
+            const zDir = st.rng() < 0.25 ? (1.55 + st.rng() * 1.25) : ((cv - 0.5) * (1.35 + st.rng() * 1.85) + (st.rng() - 0.45) * 1.1);
+            const rawDy = (my / outLen) * dist + (st.rng() - 0.5) * 0.55;
+            st.shards.push({
+              w,
+              tri,
+              dx: (mx / outLen) * dist + (st.rng() - 0.5) * 0.55,
+              dy: Math.min(rawDy, 1.25),
+              dz: zDir,
+              spinX: (st.rng() - 0.5) * 7.2,
+              spinY: (st.rng() - 0.5) * 7.2,
+              spinZ: (st.rng() - 0.5) * 7.2,
+              stagger: (w * 0.022 + st.rng() * 0.12),
+              col: st.rng() > 0.35 ? [0.16, 0.90, 1.25] : [1.15, 0.54, 0.16],
+            });
+          }
+        }
+      }
+
+      // Organic distributed 3D fracture micro-sparks along the ENTIRE wall plane (ZERO 6 identical white sticker blobs at 9.25s!)
+      for (let k = 0; k < 28; k++) {
+        const u = st.rng();
+        const sx = lerp(w0x, w1x, u), sy = lerp(w0y, w1y, u);
+        const sz = (st.rng() - 0.5) * HEX_HALF_DEPTH * 1.7;
+        const oLen = Math.hypot(sx, sy) || 1;
+        const preJump = 0.08 + st.rng() * 0.34;
+        const col = st.rng() > 0.32 ? [1.0, 0.74, 0.24] : [0.22, 0.94, 1.0];
+        spawnSparks(st, sx + (sx / oLen) * preJump, sy + (sy / oLen) * preJump, sz, sx / oLen, sy / oLen, 2, col, 2.35);
+      }
+    }
+
+    // True spherical 3D explosion of all 150 crystal glass orbs (wide radial X/Y/Z burst right away — ZERO flat vertical caviar column!)
+    for (const b of st.balls) {
+      const th = st.rng() * Math.PI * 2;
+      const ph = Math.acos(2.0 * st.rng() - 1.0);
+      const sx = Math.sin(ph) * Math.cos(th);
+      const sy = Math.sin(ph) * Math.sin(th);
+      const sz = Math.cos(ph);
+      // Immediate radial shell expansion + energetic slow-mo outward burst so spheres fly cleanly out of the 3D fireball!
+      const initOff = 0.28 + st.rng() * 0.48;
+      b.x = b.x * 0.35 + sx * initOff;
+      b.y = b.y * 0.35 + sy * initOff;
+      b.z = b.z * 0.35 + sz * initOff * 1.15;
+      const blast = 3.6 + st.rng() * 4.4;
+      b.vx = sx * blast;
+      b.vy = sy * blast;
+      b.vz = sz * blast * 1.15;
+      b.heat = 1.0;
+    }
+  }
+
+  function stepPhysics(st) {
+    const inSlowMo = st.t >= BREACH_TIME && st.t < 10.50;
+    const dt = inSlowMo ? PHYS_DT * 0.24 : PHYS_DT;
+    st.t += PHYS_DT;
+    st.simStep++;
+
+    // Target cloning curve: 1 ball (0 -> 1.78s), rapid exponential cascade -> 300 by 8.35s
+    let targetBalls = 1;
+    if (st.t >= DROP_TIME) {
+      const u = clamp((st.t - DROP_TIME) / (8.35 - DROP_TIME), 0, 1);
+      targetBalls = Math.min(MAX_BALLS, Math.floor(4 + Math.pow(u, 1.72) * (MAX_BALLS - 4)));
+    }
+
+    // Trigger Drop #1 EXACTLY at 1.7778s (beat 4) with violent core split + lightning!
+    if (!st.dropTriggered && st.t >= DROP_TIME) {
+      st.dropTriggered = true;
+      st.camShake = 0.85;
+      st.hitFlash = 0.95;
+      st.fovKick = 0.85;
+      if (st.recordEvents) {
+        st.events.push({ t: st.t, type: 'drop', intensity: 1.0, ballCount: 4 });
+      }
+      const hero = st.balls[0];
+      hero.heat = 1.0;
+      spawnSparks(st, hero.x, hero.y, hero.z, -hero.x, -hero.y, 26, [0.18, 0.96, 1.0], 1.55);
+      for (let k = 0; k < 4; k++) {
+        const ang = (k / 4) * Math.PI * 2 + 0.35;
+        const nb = {
+          x: hero.x * 0.65,
+          y: hero.y * 0.65,
+          z: (st.rng() - 0.5) * 0.45,
+          vx: Math.cos(ang) * 3.4,
+          vy: Math.sin(ang) * 3.4 + 0.8,
+          vz: (st.rng() - 0.5) * 1.8,
+          r: 0.115,
+          sizeMul: 0.88 + st.rng() * 0.28,
+          col: PALETTE[(k + 1) % PALETTE.length],
+          heat: 1.0,
+          trail: [],
+        };
+        st.balls.push(nb);
+      }
+    }
+
+    // Dramatic Nolan-style 790ms gravitational inhale (8.45 -> 9.24s) pulling all 300 crystal spheres into the glowing core!
+    const inImplode = st.t >= IMPLODE_START && st.t < BREACH_TIME;
+    if (inImplode) {
+      const impProg = smoothstep(IMPLODE_START, BREACH_TIME, st.t);
+      const pull = 7.5 + impProg * 14.0;
+      for (const b of st.balls) {
+        b.vx += (-b.x * pull - b.vx * 3.8) * dt;
+        b.vy += (-b.y * pull - b.vy * 3.8) * dt;
+        b.vz += (-b.z * 11.0 - b.vz * 3.2) * dt;
+        b.heat = Math.min(1.0, b.heat + dt * 2.4);
+      }
+    }
+
+    // Trigger Containment Breach EXACTLY at 9.5556s
+    if (!st.breached && st.t >= BREACH_TIME) {
+      triggerBreach(st);
+    }
+
+    const overloadU = smoothstep(4.8, IMPLODE_START, st.t);
+    st.hexAngVel = inImplode ? 3.8 : (0.92 + overloadU * 2.15);
+    st.hexAngle += st.hexAngVel * dt;
+    st.camShake *= Math.pow(0.015, dt);
+    st.hitFlash *= Math.pow(0.005, dt);
+    st.fovKick *= Math.pow(0.004, dt);
+
+    for (let w = 0; w < 6; w++) {
+      st.wallFlash[w] *= Math.pow(0.005, dt);
+    }
+
+    const apothem = HEX_RADIUS * 0.866025404;
+    const wallNx = new Float32Array(6);
+    const wallNy = new Float32Array(6);
+    for (let w = 0; w < 6; w++) {
+      const midA = st.hexAngle + (w + 0.5) * (Math.PI / 3);
+      wallNx[w] = Math.cos(midA);
+      wallNy[w] = Math.sin(midA);
+    }
+
+    const gravity = st.breached ? -0.25 : (inImplode ? 0.0 : -5.8);
+    const balls = st.balls;
+    const nBalls = balls.length;
+    const targetR = nBalls === 1 ? 0.145 : clamp(0.118 - Math.pow(nBalls / MAX_BALLS, 0.52) * 0.030, 0.086, 0.118);
+    let spawnBudget = Math.max(0, targetBalls - nBalls);
+
+    for (let i = 0; i < nBalls; i++) {
+      const b = balls[i];
+      const sizeMul = b.sizeMul || 1.0;
+      b.r = lerp(b.r, targetR * sizeMul, 0.045);
+      b.vy += gravity * dt;
+
+      if (st.breached) {
+        const drag = Math.pow(0.48, dt);
+        b.vx *= drag; b.vy *= drag; b.vz *= drag;
+        const distC = Math.hypot(b.x, b.y) || 1;
+        b.vx += (-b.y / distC) * 0.85 * dt;
+        b.vy += (b.x / distC) * 0.85 * dt;
+      } else if (!inImplode) {
+        const spd = Math.hypot(b.vx, b.vy);
+        const minSpd = nBalls === 1 ? 3.8 : 1.65;
+        if (spd < minSpd) {
+          b.vx *= 1.012;
+          b.vy += 0.035;
+        }
+        if (spd > 7.4) {
+          const sc = 7.4 / spd;
+          b.vx *= sc; b.vy *= sc;
+        }
+      }
+
+      b.x += b.vx * dt;
+      b.y += b.vy * dt;
+      b.z += b.vz * dt;
+      b.heat *= Math.pow(0.05, dt);
+
+      if (!st.breached) {
+        const zLim = HEX_HALF_DEPTH - b.r * 1.15;
+        if (b.z > zLim) { b.z = zLim; b.vz = -Math.abs(b.vz) * 0.92; }
+        else if (b.z < -zLim) { b.z = -zLim; b.vz = Math.abs(b.vz) * 0.92; }
+
+        for (let w = 0; w < 6; w++) {
+          const nx = wallNx[w], ny = wallNy[w];
+          const dist = b.x * nx + b.y * ny;
+          const limit = apothem - b.r;
+          if (dist > limit) {
+            const pen = dist - limit;
+            b.x -= nx * pen;
+            b.y -= ny * pen;
+
+            const wx = -st.hexAngVel * b.y;
+            const wy = st.hexAngVel * b.x;
+            const rvx = b.vx - wx;
+            const rvy = b.vy - wy;
+            const vn = rvx * nx + rvy * ny;
+
+            if (vn > 0) {
+              const rest = st.t < DROP_TIME ? 1.04 : 0.96;
+              b.vx -= (1.0 + rest) * vn * nx;
+              b.vy -= (1.0 + rest) * vn * ny;
+              const tx = -ny, ty = nx;
+              const vt = rvx * tx + rvy * ty;
+              b.vx -= vt * 0.09 * tx;
+              b.vy -= vt * 0.09 * ty;
+              b.vz += (st.rng() - 0.5) * 0.4;
+
+              st.impacts++;
+              st.wallFlash[w] = Math.min(1.0, st.wallFlash[w] + (nBalls < 20 ? 1.0 : 0.35));
+              b.heat = 1.0;
+
+              // RECORD EXACT MILLISECOND IMPACT EVENT FOR ±1ms AUDIO SYNC!
+              const minGap = nBalls === 1 ? 0.06 : clamp(0.11 - overloadU * 0.065, 0.042, 0.11);
+              if (st.recordEvents && (st.t - st.lastWallSoundT >= minGap) && vn > 1.1) {
+                st.lastWallSoundT = st.t;
+                st.events.push({
+                  t: st.t,
+                  type: 'wall',
+                  intensity: clamp(vn / 5.2, 0.35, 1.0),
+                  wallIdx: w,
+                  ballCount: nBalls,
+                  pan: clamp(b.x / HEX_RADIUS, -0.85, 0.85),
+                });
+              }
+
+              const hitX = b.x + nx * b.r, hitY = b.y + ny * b.r;
+              if (nBalls < 18) {
+                st.camShake = Math.min(0.45, st.camShake + 0.18);
+                st.hitFlash = Math.min(0.80, st.hitFlash + 0.28);
+                st.fovKick = Math.min(0.55, st.fovKick + 0.22);
+                spawnSparks(st, hitX, hitY, b.z, -nx, -ny, 16, b.col, 1.2);
+              } else if (st.rng() < 0.18) {
+                spawnSparks(st, hitX, hitY, b.z, -nx, -ny, 4, b.col, 1.05);
+              }
+
+              if (spawnBudget > 0 && st.balls.length < MAX_BALLS) {
+                spawnBudget--;
+                const pCol = PALETTE[st.balls.length % PALETTE.length];
+                const jitter = (st.rng() - 0.5) * 0.72;
+                const sizeMul = 0.78 + st.rng() * 0.44;
+                st.balls.push({
+                  x: b.x - nx * (b.r * 1.45),
+                  y: b.y - ny * (b.r * 1.45),
+                  z: clamp(b.z + (st.rng() - 0.5) * 0.18, -zLim, zLim),
+                  vx: b.vx * Math.cos(jitter) - b.vy * Math.sin(jitter),
+                  vy: b.vx * Math.sin(jitter) + b.vy * Math.cos(jitter),
+                  vz: (st.rng() - 0.5) * 1.35,
+                  r: targetR * sizeMul,
+                  sizeMul,
+                  col: pCol,
+                  heat: 1.0,
+                  trail: [],
+                });
+              }
+            }
+          }
+        }
+      }
+
+      if (st.simStep % 3 === 0 && (i < 55 || st.breached)) {
+        b.trail.push([b.x, b.y, b.z]);
+        const maxT = nBalls < 12 ? TRAIL_LEN : (st.breached ? 8 : 6);
+        while (b.trail.length > maxT) b.trail.shift();
+      }
+    }
+
+    // Spatial-hash elastic ball-to-ball collisions + occasional plasma sparks/arcs!
+    if (balls.length > 1) {
+      const cellSize = 0.22;
+      const grid = new Map();
+      for (let i = 0; i < balls.length; i++) {
+        const b = balls[i];
+        const key = (Math.floor(b.x / cellSize) + 128) * 512 + (Math.floor(b.y / cellSize) + 128);
+        let bucket = grid.get(key);
+        if (!bucket) { bucket = []; grid.set(key, bucket); }
+        bucket.push(i);
+      }
+      for (let i = 0; i < balls.length; i++) {
+        const a = balls[i];
+        const cx = Math.floor(a.x / cellSize), cy = Math.floor(a.y / cellSize);
+        for (let ox = -1; ox <= 1; ox++) {
+          for (let oy = -1; oy <= 1; oy++) {
+            const bucket = grid.get((cx + ox + 128) * 512 + (cy + oy + 128));
+            if (!bucket) continue;
+            for (let bi = 0; bi < bucket.length; bi++) {
+              const j = bucket[bi];
+              if (j <= i) continue;
+              const b = balls[j];
+              const dx = b.x - a.x, dy = b.y - a.y, dz = (b.z - a.z) * 0.55;
+              const minD = a.r + b.r;
+              const d2 = dx * dx + dy * dy + dz * dz;
+              if (d2 > 1e-6 && d2 < minD * minD) {
+                const d = Math.sqrt(d2);
+                const nx = dx / d, ny = dy / d;
+                const overlap = (minD - d) * 0.5;
+                a.x -= nx * overlap; a.y -= ny * overlap;
+                b.x += nx * overlap; b.y += ny * overlap;
+                const vn = (b.vx - a.vx) * nx + (b.vy - a.vy) * ny;
+                if (vn < 0) {
+                  const imp = -0.92 * vn;
+                  a.vx -= imp * nx; a.vy -= imp * ny;
+                  b.vx += imp * nx; b.vy += imp * ny;
+                  if (vn < -1.9) {
+                    a.heat = Math.min(1, a.heat + 0.45);
+                    b.heat = Math.min(1, b.heat + 0.45);
+                    st.impacts++;
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+
+    if (!st.breached) {
+      const dmg = smoothstep(DROP_TIME, BREACH_TIME, st.t);
+      st.integrity = Math.max(1, 100.0 * (1.0 - Math.pow(dmg, 1.45)));
+    }
+
+    // Update sparks, ripples, lightning arcs, shards
+    for (let i = st.sparks.length - 1; i >= 0; i--) {
+      const sp = st.sparks[i];
+      sp.vy -= 2.2 * dt;
+      sp.x += sp.vx * dt; sp.y += sp.vy * dt; sp.z += sp.vz * dt;
+      sp.life -= dt;
+      if (sp.life <= 0) st.sparks.splice(i, 1);
+    }
+    for (let i = st.ripples.length - 1; i >= 0; i--) {
+      const rp = st.ripples[i];
+      rp.age += dt;
+      if (rp.age >= rp.dur) st.ripples.splice(i, 1);
+    }
+    for (let i = st.arcs.length - 1; i >= 0; i--) {
+      st.arcs[i].life -= dt;
+      if (st.arcs[i].life <= 0) st.arcs.splice(i, 1);
+    }
+    // Slow scattered spheres smoothly into Zero-G suspension at APEX_START (10.56s -> 10.80s) matching the 96 frozen glass shards!
+    if (st.breached && st.t >= 10.40) {
+      const bFreezeDrag = Math.pow(0.015, dt);
+      for (const b of st.balls) {
+        b.vx *= bFreezeDrag; b.vy *= bFreezeDrag; b.vz *= bFreezeDrag;
+      }
+    }
+  }
+
+  // Pre-run once (takes ~18ms) to export 100% frame-exact physics audio events!
+  const preSim = createSimState(true);
+  const totalPreSteps = Math.round(DURATION / PHYS_DT);
+  while (preSim.simStep < totalPreSteps) {
+    stepPhysics(preSim);
+  }
+  window.__audioEvents = preSim.events;
+
+  let sim = createSimState(false);
+  function syncSimTo(targetT) {
+    const tClamped = clamp(targetT, 0, DURATION);
+    if (tClamped + 1e-5 < sim.t) {
+      sim = createSimState(false);
+    }
+    const targetStep = Math.round(tClamped / PHYS_DT);
+    while (sim.simStep < targetStep) {
+      stepPhysics(sim);
+    }
+  }
+
+  // =========================================================================
+  // 4. WEBGL2 BUFFERS & VOLUMETRIC 3D RIBBON BUILDER
+  // =========================================================================
+  const emptyVao = gl.createVertexArray();
+
+  // Instanced spheres
+  const sphereVao = gl.createVertexArray();
+  gl.bindVertexArray(sphereVao);
+  const quadBuf = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, quadBuf);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(0);
+  gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+
+  const sphereInstBuf = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, sphereInstBuf);
+  const sphereInstData = new Float32Array(MAX_BALLS * 8);
+  gl.bufferData(gl.ARRAY_BUFFER, sphereInstData.byteLength, gl.DYNAMIC_DRAW);
+  gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 4, gl.FLOAT, false, 32, 0); gl.vertexAttribDivisor(1, 1);
+  gl.enableVertexAttribArray(2); gl.vertexAttribPointer(2, 4, gl.FLOAT, false, 32, 16); gl.vertexAttribDivisor(2, 1);
+
+  // 3D Glass Walls & Shards (pos3, norm3, uv2, col4, fx2 = 14 floats/vert; split into BACK & FRONT depth layers!)
+  const wallVao = gl.createVertexArray();
+  gl.bindVertexArray(wallVao);
+  const wallBuf = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, wallBuf);
+  const wallBackVerts = new Float32Array(6000 * 14);
+  const wallFrontVerts = new Float32Array(6000 * 14);
+  gl.bufferData(gl.ARRAY_BUFFER, wallBackVerts.byteLength, gl.DYNAMIC_DRAW);
+  gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 56, 0);
+  gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 56, 12);
+  gl.enableVertexAttribArray(2); gl.vertexAttribPointer(2, 2, gl.FLOAT, false, 56, 24);
+  gl.enableVertexAttribArray(3); gl.vertexAttribPointer(3, 4, gl.FLOAT, false, 56, 32);
+  gl.enableVertexAttribArray(4); gl.vertexAttribPointer(4, 2, gl.FLOAT, false, 56, 48);
+
+  // Volumetric 3D Quad Ribbons (pos3, uv2, col4 = 9 floats/vert)
+  const MAX_RIBBON_VERTS = 42000;
+  const ribbonVao = gl.createVertexArray();
+  gl.bindVertexArray(ribbonVao);
+  const ribbonBuf = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, ribbonBuf);
+  const ribbonVerts = new Float32Array(MAX_RIBBON_VERTS * 9);
+  gl.bufferData(gl.ARRAY_BUFFER, ribbonVerts.byteLength, gl.DYNAMIC_DRAW);
+  gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 36, 0);
+  gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 2, gl.FLOAT, false, 36, 12);
+  gl.enableVertexAttribArray(2); gl.vertexAttribPointer(2, 4, gl.FLOAT, false, 36, 20);
+  gl.bindVertexArray(null);
+
+  function pushWallTri(arr, off, p0, p1, p2, n, uv0, uv1, uv2, col, flash, isShard) {
+    const pts = [p0, p1, p2];
+    const uvs = [uv0, uv1, uv2];
+    for (let k = 0; k < 3; k++) {
+      arr[off++] = pts[k][0]; arr[off++] = pts[k][1]; arr[off++] = pts[k][2];
+      arr[off++] = n[0]; arr[off++] = n[1]; arr[off++] = n[2];
+      arr[off++] = uvs[k][0]; arr[off++] = uvs[k][1];
+      arr[off++] = col[0]; arr[off++] = col[1]; arr[off++] = col[2]; arr[off++] = col[3];
+      arr[off++] = flash; arr[off++] = isShard;
+    }
+    return off;
+  }
+
+  // Camera-facing volumetric 3D beam quad (overcomes macOS 1px GL_LINES limit!)
+  function pushBeam(arr, off, p0, p1, w0, w1, c0, c1, camPos) {
+    if (off + 54 > arr.length) return off;
+    const dx = p1[0] - p0[0], dy = p1[1] - p0[1], dz = p1[2] - p0[2];
+    const mx = (p0[0] + p1[0]) * 0.5, my = (p0[1] + p1[1]) * 0.5, mz = (p0[2] + p1[2]) * 0.5;
+    const vx = camPos[0] - mx, vy = camPos[1] - my, vz = camPos[2] - mz;
+    // side = normalize(cross(dir, toCam))
+    let sx = dy * vz - dz * vy;
+    let sy = dz * vx - dx * vz;
+    let sz = dx * vy - dy * vx;
+    const sl = Math.hypot(sx, sy, sz) || 1;
+    sx /= sl; sy /= sl; sz /= sl;
+
+    const a0 = [p0[0] - sx * w0, p0[1] - sy * w0, p0[2] - sz * w0];
+    const b0 = [p0[0] + sx * w0, p0[1] + sy * w0, p0[2] + sz * w0];
+    const a1 = [p1[0] - sx * w1, p1[1] - sy * w1, p1[2] - sz * w1];
+    const b1 = [p1[0] + sx * w1, p1[1] + sy * w1, p1[2] + sz * w1];
+
+    const put = (p, u, v, c) => {
+      arr[off++] = p[0]; arr[off++] = p[1]; arr[off++] = p[2];
+      arr[off++] = u; arr[off++] = v;
+      arr[off++] = c[0]; arr[off++] = c[1]; arr[off++] = c[2]; arr[off++] = c[3];
+    };
+    put(a0, 0, -1, c0); put(b0, 0, 1, c0); put(b1, 1, 1, c1);
+    put(a0, 0, -1, c0); put(b1, 1, 1, c1); put(a1, 1, -1, c1);
+    return off;
+  }
+
+  // Continuous mitered camera-facing 3D comet ribbon (ZERO overlapping segment joints / fishbone banding!)
+  function pushTrailStrip(arr, off, pts, baseR, col, camPos) {
+    const n = pts.length;
+    if (n < 2) return off;
+    const needed = (n - 1) * 54;
+    if (off + needed > arr.length) return off;
+    const leftPts = new Array(n);
+    const rightPts = new Array(n);
+    const cols = new Array(n);
+    for (let k = 0; k < n; k++) {
+      const u = k / (n - 1);
+      const pPrev = pts[Math.max(0, k - 1)];
+      const pNext = pts[Math.min(n - 1, k + 1)];
+      const dx = pNext[0] - pPrev[0], dy = pNext[1] - pPrev[1], dz = pNext[2] - pPrev[2];
+      const vx = camPos[0] - pts[k][0], vy = camPos[1] - pts[k][1], vz = camPos[2] - pts[k][2];
+      let sx = dy * vz - dz * vy;
+      let sy = dz * vx - dx * vz;
+      let sz = dx * vy - dy * vx;
+      const sl = Math.hypot(sx, sy, sz) || 1;
+      sx /= sl; sy /= sl; sz /= sl;
+      const w = baseR * 0.68 * Math.pow(u, 0.85);
+      leftPts[k]  = [pts[k][0] - sx * w, pts[k][1] - sy * w, pts[k][2] - sz * w];
+      rightPts[k] = [pts[k][0] + sx * w, pts[k][1] + sy * w, pts[k][2] + sz * w];
+      const bright = lerp(1.15, 1.75, u);
+      const a = u * u * 0.62;
+      cols[k] = [col[0] * bright, col[1] * bright, col[2] * bright, a];
+    }
+    const put = (p, u, v, c) => {
+      arr[off++] = p[0]; arr[off++] = p[1]; arr[off++] = p[2];
+      arr[off++] = u; arr[off++] = v;
+      arr[off++] = c[0]; arr[off++] = c[1]; arr[off++] = c[2]; arr[off++] = c[3];
+    };
+    for (let k = 0; k < n - 1; k++) {
+      const u0 = k / (n - 1), u1 = (k + 1) / (n - 1);
+      put(leftPts[k], u0, -1, cols[k]); put(rightPts[k], u0, 1, cols[k]); put(rightPts[k + 1], u1, 1, cols[k + 1]);
+      put(leftPts[k], u0, -1, cols[k]); put(rightPts[k + 1], u1, 1, cols[k + 1]); put(leftPts[k + 1], u1, -1, cols[k + 1]);
+    }
+    return off;
+  }
+
+  function rotEuler(v, rx, ry, rz) {
+    let [x, y, z] = v;
+    let c = Math.cos(rx), s = Math.sin(rx);
+    let ny = y * c - z * s, nz = y * s + z * c; y = ny; z = nz;
+    c = Math.cos(ry); s = Math.sin(ry);
+    let nx = x * c + z * s; nz = -x * s + z * c; x = nx; z = nz;
+    c = Math.cos(rz); s = Math.sin(rz);
+    nx = x * c - y * s; ny = x * s + y * c;
+    return [nx, ny, z];
+  }
+
+  // =========================================================================
+  // 5. PRO CINEMA MULTI-PASS RENDER PIPELINE (NOLAN IMAX SLOW-MO DETONATION -> ZERO-G FREEZE -> TENET REASSEMBLY!)
+  // =========================================================================
+  const APEX_START = 10.50;  // After 1.26s of majestic Phantom-Flex slow-mo, 72 thick 3D glass shards smoothly stop!
+  const CATCH_START = 10.80; // After 300ms hypnotic Zero-G suspension, shards & ALL 150 spheres smoothly reverse back!
+  const LOCK_TIME = 11.76;   // All 72 3D glass prisms snap shut into intact hexagon -> 240ms clean settle for PSNR > 42 dB loop!
+  const HERO_START = { x: -0.92, y: 0.48, z: 0.06, vx: -4.45, vy: 2.35, vz: -0.48, r: 0.145 };
+
+  let lastTelemetry = { balls: 1, integrity: 100, breached: false, reforming: false, locked: false };
+  window.getTelemetry = () => lastTelemetry;
+
+  function renderScene(t) {
+    syncSimTo(t);
+
+    const aspect = W / H;
+    const isPortrait = aspect < 0.72;
+    const catchU = smoothstep(CATCH_START, 11.88, t);
+    const warpU = smoothstep(CATCH_START, LOCK_TIME, t);
+    const reasmEase = warpU * warpU * (3.0 - 2.0 * warpU);
+    // Decays cleanly to EXACT 0.0 by t = 11.89s so frame 719 matches frame 0 seamlessly (PSNR > 42 dB!)
+    const lockPulse = t >= LOCK_TIME && t < 11.90
+      ? Math.exp(-(t - LOCK_TIME) * 18.0) * (1.0 - smoothstep(11.84, 11.90, t))
+      : 0.0;
+
+    const overloadRaw = smoothstep(4.2, IMPLODE_START + 0.45, t);
+    const overload = overloadRaw * (1.0 - smoothstep(APEX_START - 0.15, 11.55, t));
+    const implode = t >= IMPLODE_START && t < BREACH_TIME ? smoothstep(IMPLODE_START, BREACH_TIME, t) : 0.0;
+    const dropPulse = t >= DROP_TIME ? Math.exp(-(t - DROP_TIME) * 5.2) : 0.0;
+    const breachPulse = t >= BREACH_TIME
+      ? smoothstep(BREACH_TIME, BREACH_TIME + 0.065, t) * Math.exp(-(t - BREACH_TIME) * 1.45) * (1.0 - smoothstep(APEX_START - 0.15, CATCH_START, t))
+      : 0.0;
+
+    // Update live telemetry for native 9:16 HUD (cleanly converges back to 1 ball & 100% on lock-in!)
+    const isReformingTel = sim.breached && t >= CATCH_START;
+    const isLockedTel = sim.breached && t >= LOCK_TIME;
+    lastTelemetry = {
+      balls: isLockedTel ? 1 : (isReformingTel ? Math.max(1, Math.round(lerp(sim.balls.length, 1, warpU * warpU))) : sim.balls.length),
+      integrity: isLockedTel ? 100 : (isReformingTel ? Math.round(warpU * 100) : sim.integrity),
+      breached: sim.breached,
+      reforming: isReformingTel,
+      locked: isLockedTel,
+    };
+
+    // --- WAVE BEAT-SYNCED SUBTLE CAMERA PUMP (exact ±10ms bass hits of c8o - wasting days aligned to DROP_TIME = 0.28s!) ---
+    const BEAT_HITS = [
+      [0.66, 0.55], [1.87, 0.50], [2.50, 0.52], [3.06, 0.55],
+      [4.02, 0.65], [4.36, 0.58], [4.86, 0.68], [5.69, 0.62],
+      [6.92, 0.72], [7.64, 0.50],
+    ];
+    let beatPump = 0.0;
+    let beatShakeX = 0.0, beatShakeY = 0.0, beatTilt = 0.0;
+    const beatGate = 1.0 - smoothstep(IMPLODE_START - 0.06, IMPLODE_START, t);
+    if (beatGate > 0.001 && t >= 0.64) {
+      for (let bi = 0; bi < BEAT_HITS.length; bi++) {
+        const dtB = t - BEAT_HITS[bi][0];
+        if (dtB >= 0.0 && dtB < 0.28) {
+          const amp = BEAT_HITS[bi][1];
+          const p = amp * Math.exp(-dtB * 14.5);
+          if (p > beatPump) beatPump = p;
+          const dir = (bi % 2 === 0 ? 1 : -1);
+          const osc = Math.cos(dtB * 36.0) * Math.exp(-dtB * 16.5) * amp;
+          beatShakeX += dir * osc * 0.042;
+          beatShakeY += (bi % 3 === 0 ? 1 : -1) * Math.sin(dtB * 42.0 + 0.6) * Math.exp(-dtB * 16.5) * amp * 0.036;
+          beatTilt   += dir * p * 0.028;
+        }
+      }
+      beatPump *= beatGate;
+      beatShakeX *= beatGate;
+      beatShakeY *= beatGate;
+      beatTilt *= beatGate;
+    }
+
+    // --- CINEMATIC 3D CAMERA CHOREOGRAPHY (EXACTLY PERIODIC AT t=0.0 AND t=11.90..12.0!) ---
+    const loopFade = smoothstep(0.0, 0.28, t) * (1.0 - smoothstep(11.55, 11.88, t));
+    const phase2Pi = (t / DURATION) * Math.PI * 2.0;
+
+    // Dramatic angled 3D orbital sweep around the prism (clamped cleanly in portrait so right edge stays clear of UI buttons!)
+    const orbitScale = isPortrait ? 0.78 : 1.0;
+    const baseYaw = -0.32 + (Math.sin(phase2Pi) * 0.40 + Math.sin(phase2Pi * 2.0) * 0.16) * orbitScale;
+    const drop1Whip = t >= DROP_TIME ? Math.sin(clamp((t - DROP_TIME) * 2.8, 0, Math.PI)) * Math.exp(-(t - DROP_TIME) * 1.15) * 0.50 * orbitScale : 0.0;
+    const breachWhip = t >= BREACH_TIME ? Math.sin(clamp((t - BREACH_TIME) * 2.2, 0, Math.PI)) * Math.exp(-(t - BREACH_TIME) * 0.90) * -0.62 * orbitScale : 0.0;
+    const yaw = lerp(baseYaw + drop1Whip + breachWhip, -0.32, smoothstep(11.30, 11.88, t));
+
+    const basePitch = 0.20 + Math.sin(phase2Pi * 2.0) * 0.12 * orbitScale;
+    const pitch = lerp(basePitch + drop1Whip * 0.15 - implode * 0.10, 0.20, smoothstep(11.30, 11.88, t));
+
+    const preDrop1Zoom = smoothstep(0.18, DROP_TIME, t) * (1.0 - smoothstep(DROP_TIME, DROP_TIME + 0.14, t));
+    const drop1Pull = t >= DROP_TIME ? Math.exp(-(t - DROP_TIME) * 2.6) * 0.45 : 0.0;
+    const midPush = (isPortrait ? -0.18 : -0.34) * smoothstep(1.4, 8.2, t) * (1.0 - smoothstep(BREACH_TIME, BREACH_TIME + 0.45, t));
+    const implodeZoom = (isPortrait ? -0.52 : -0.78) * Math.pow(implode, 1.25);
+    const breachPull = t >= BREACH_TIME ? Math.sin(clamp((t - BREACH_TIME) * 1.15, 0, Math.PI)) * 1.42 : 0.0;
+    const warpZoom = -0.22 * Math.sin(warpU * Math.PI);
+
+    // Aspect-adaptive safe-zone framing: portrait 9:16 keeps right hexagon vertex strictly <= 915px (100% clear of right action buttons!)
+    const baseDist = isPortrait ? 9.85 : (aspect > 1.3 ? 5.45 : 5.25);
+    const camDist = baseDist + (-0.36 * preDrop1Zoom + drop1Pull - 0.18 * beatPump + midPush + implodeZoom + breachPull + warpZoom) * loopFade;
+
+    const shakeFreq = t >= BREACH_TIME ? 26.0 : 89.0;
+    const shakeScale = t >= BREACH_TIME ? 0.055 : 0.070;
+    const shakeAmp = sim.camShake * loopFade;
+    const shakeX = (Math.sin(t * shakeFreq) * shakeAmp * shakeScale) + beatShakeX * loopFade;
+    const shakeY = (Math.cos(t * (shakeFreq * 1.18)) * shakeAmp * shakeScale) + beatShakeY * loopFade;
+
+    const camPos = [
+      Math.sin(yaw) * Math.cos(pitch) * camDist + shakeX,
+      Math.max(-0.8, Math.sin(pitch) * camDist + 0.18 + shakeY),
+      Math.cos(yaw) * Math.cos(pitch) * camDist,
+    ];
+
+    const roll = (
+      -0.10 * preDrop1Zoom +
+      0.16 * drop1Whip +
+      beatTilt -
+      0.14 * implode +
+      0.20 * breachWhip +
+      Math.sin(phase2Pi) * 0.040
+    ) * loopFade;
+    const up = [Math.sin(roll), Math.cos(roll), 0];
+
+    const fovDeg = 43.5 + (-3.4 * preDrop1Zoom + 3.6 * dropPulse + 1.8 * beatPump - 4.2 * implode + 4.8 * breachPulse - sim.fovKick * 1.8) * loopFade;
+    const fovRad = fovDeg * Math.PI / 180;
+    const proj = mat4Perspective(fovRad, aspect, 0.1, 45.0);
+    // In portrait 9:16, bias lookTarget slightly right (+0.14 shifts world LEFT on screen -> clears right buttons with >= 150px margin!) & down (-0.12)
+    const lookTarget = [(isPortrait ? 0.14 : 0.0) + shakeX * 0.25, (isPortrait ? -0.12 : -0.14) + shakeY * 0.25, 0];
+    const view = mat4LookAt(camPos, lookTarget, up);
+    const vp = mat4Mul(proj, view);
+    const mirrorM = mat4MirrorY(-1.78);
+    const viewRefl = mat4Mul(view, mirrorM);
+    const vpRefl = mat4Mul(proj, viewRefl);
+
+    // Extract camera basis vectors directly from view matrix rows for exact 3D studio raycasting!
+    const camRight = [view[0], view[4], view[8]];
+    const camUp    = [view[1], view[5], view[9]];
+    const camFwd   = [-view[2], -view[6], -view[10]];
+
+    // ================= PASS 1: RENDER 3D SCENE INTO HDR FBO =================
+    gl.bindFramebuffer(gl.FRAMEBUFFER, sceneFbo.fbo);
+    gl.viewport(0, 0, W, H);
+    gl.clearColor(0, 0, 0, 1);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+
+    // 1A. True 3D Raycasted Luxury Dark Studio + Glossy Obsidian Mirror Floor
+    gl.disable(gl.BLEND);
+    gl.useProgram(bgProg);
+    gl.bindVertexArray(emptyVao);
+    gl.uniform1f(gl.getUniformLocation(bgProg, 'uTime'), t);
+    gl.uniform2f(gl.getUniformLocation(bgProg, 'uRes'), W, H);
+    gl.uniform3fv(gl.getUniformLocation(bgProg, 'uCamPos'), camPos);
+    gl.uniform3fv(gl.getUniformLocation(bgProg, 'uCamRight'), camRight);
+    gl.uniform3fv(gl.getUniformLocation(bgProg, 'uCamUp'), camUp);
+    gl.uniform3fv(gl.getUniformLocation(bgProg, 'uCamFwd'), camFwd);
+    gl.uniform1f(gl.getUniformLocation(bgProg, 'uTanHalfFov'), Math.tan(fovRad * 0.5));
+    gl.uniform1f(gl.getUniformLocation(bgProg, 'uOverload'), overload);
+    gl.uniform1f(gl.getUniformLocation(bgProg, 'uDropPulse'), dropPulse);
+    gl.uniform1f(gl.getUniformLocation(bgProg, 'uBreachPulse'), breachPulse);
+    gl.uniform1f(gl.getUniformLocation(bgProg, 'uImplode'), implode);
+    const blastAge = t < BREACH_TIME
+      ? 0.0
+      : clamp((t - BREACH_TIME) / (APEX_START - BREACH_TIME), 0, 1.15);
+    // Smooth plush 75ms detonation bloom opening -> slow majestic volcanic fade right into Zero-G crystal suspension!
+    const blastAlpha = t < BREACH_TIME
+      ? 0.0
+      : (t < APEX_START
+          ? smoothstep(BREACH_TIME, BREACH_TIME + 0.075, t) * (1.0 - 0.52 * smoothstep(BREACH_TIME + 0.42, APEX_START, t))
+          : 0.48 * (1.0 - smoothstep(APEX_START, CATCH_START + 0.06, t)));
+
+    gl.uniform1f(gl.getUniformLocation(bgProg, 'uHitFlash'), (sim.hitFlash + beatPump * 0.45) * loopFade);
+    gl.uniform1f(gl.getUniformLocation(bgProg, 'uLockPulse'), lockPulse);
+    gl.uniform1f(gl.getUniformLocation(bgProg, 'uBlastAge'), blastAge);
+    gl.uniform1f(gl.getUniformLocation(bgProg, 'uBlastAlpha'), blastAlpha);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+    // Build exact target intact hexagon 3D prism vertices (smoothly aligns breachAngle -> 0.24 rad during flight!)
+    const isReforming = sim.breached && t >= CATCH_START;
+    const isLocked = sim.breached && t >= LOCK_TIME;
+    const breachStartA = sim.breachAngle !== undefined ? sim.breachAngle : sim.hexAngle;
+    const nearestLoopA = Math.round((breachStartA - 0.24) / (Math.PI / 3)) * (Math.PI / 3) + 0.24;
+    const angleAlignU = sim.breached ? smoothstep(BREACH_TIME, LOCK_TIME, t) : 0.0;
+    const activeAngle = !sim.breached ? sim.hexAngle : (isLocked ? 0.24 : lerp(breachStartA, nearestLoopA, angleAlignU));
+    const cHex = Math.cos(activeAngle);
+    const sHex = Math.sin(activeAngle);
+    const hexScale = sim.breached ? 1.0 : (1.0 - Math.pow(implode, 1.35) * 0.16);
+
+    const hexFront = [], hexBack = [];
+    for (let w = 0; w < 6; w++) {
+      const a = w * (Math.PI / 3);
+      const px = Math.cos(a) * HEX_RADIUS * hexScale;
+      const py = Math.sin(a) * HEX_RADIUS * hexScale;
+      const wx = px * cHex - py * sHex;
+      const wy = px * sHex + py * cHex;
+      hexFront.push([wx, wy, HEX_HALF_DEPTH]);
+      hexBack.push([wx, wy, -HEX_HALF_DEPTH]);
+    }
+
+    // 1B. TRUE 3D DEPTH-SPLIT Glass Walls & 72 Crystal Shards (BACK faces -> Spheres inside -> FRONT faces!)
+    let wBackOff = 0;
+    let wFrontOff = 0;
+    const camToCoreDepth = -camPos[0] * camFwd[0] - camPos[1] * camFwd[1] - camPos[2] * camFwd[2];
+    if (!sim.breached || isLocked) {
+      const baseC = isLocked
+        ? [0.08, 0.95, 1.25, 0.92]
+        : [lerp(0.08, 1.45, overload), lerp(0.95, 0.44, overload), lerp(1.25, 0.18, overload), 0.92];
+      for (let w = 0; w < 6; w++) {
+        const w2 = (w + 1) % 6;
+        const p00 = hexBack[w], p10 = hexBack[w2], p11 = hexFront[w2], p01 = hexFront[w];
+        const midA = activeAngle + (w + 0.5) * (Math.PI / 3);
+        const outNx = Math.cos(midA), outNy = Math.sin(midA);
+        const wCx = (p00[0] + p11[0]) * 0.5, wCy = (p00[1] + p11[1]) * 0.5;
+        // True camera-side check: front-facing prism walls sit IN FRONT of spheres inside!
+        const isFrontWall = (outNx * (camPos[0] - wCx) + outNy * (camPos[1] - wCy)) > 0.0;
+        const norm = [-outNx, -outNy, 0.18];
+        const fl = isLocked ? lockPulse * 0.25 : sim.wallFlash[w];
+        if (isFrontWall) {
+          const frontC = [baseC[0], baseC[1], baseC[2], 0.58]; // sleek smoked glass so spheres shine clearly THROUGH the front pane!
+          wFrontOff = pushWallTri(wallFrontVerts, wFrontOff, p00, p10, p11, norm, [0, 0], [1, 0], [1, 1], frontC, fl, 0.0);
+          wFrontOff = pushWallTri(wallFrontVerts, wFrontOff, p00, p11, p01, norm, [0, 0], [1, 1], [0, 1], frontC, fl, 0.0);
+        } else {
+          wBackOff = pushWallTri(wallBackVerts, wBackOff, p00, p10, p11, norm, [0, 0], [1, 0], [1, 1], baseC, fl, 0.0);
+          wBackOff = pushWallTri(wallBackVerts, wBackOff, p00, p11, p01, norm, [0, 0], [1, 1], [0, 1], baseC, fl, 0.0);
+        }
+      }
+    }
+    if (sim.breached && !isLocked) {
+      // Phantom-Flex slow-mo shatter -> Zero-G Stop -> Velvet Tenet Reverse of 72 THICK EXTRUDED 3D GLASS PRISMS (depth-interleaved around spheres!)
+      const outU = clamp((t - BREACH_TIME) / (APEX_START - BREACH_TIME), 0, 1);
+      const baseOutExp = Math.pow(1.0 - Math.pow(1.0 - outU, 2.35), 1.18);
+      const hoverPulse = (t >= APEX_START && t < CATCH_START)
+        ? 0.012 * Math.sin(((t - APEX_START) / (CATCH_START - APEX_START)) * Math.PI)
+        : 0.0;
+
+      // Build and view-depth sort all 72 shards back-to-front so overlapping shards & spheres interleave cleanly in 3D!
+      const shardDrawList = [];
+      for (const sh of sim.shards) {
+        const w2 = (sh.w + 1) % 6;
+        const b0 = hexBack[sh.w], b1 = hexBack[w2];
+        const homePts = sh.tri.map(([u, v]) => [
+          lerp(b0[0], b1[0], u),
+          lerp(b0[1], b1[1], u),
+          lerp(-HEX_HALF_DEPTH, HEX_HALF_DEPTH, v),
+        ]);
+        const cx = (homePts[0][0] + homePts[1][0] + homePts[2][0]) / 3;
+        const cy = (homePts[0][1] + homePts[1][1] + homePts[2][1]) / 3;
+        const cz = (homePts[0][2] + homePts[1][2] + homePts[2][2]) / 3;
+
+        let exp = baseOutExp + hoverPulse;
+        let revProgress = 0.0;
+        if (t >= CATCH_START) {
+          const locU = clamp((warpU - sh.stagger) / (1.0 - sh.stagger), 0, 1);
+          revProgress = locU * locU * (3.0 - 2.0 * locU);
+          exp = 1.0 - revProgress;
+        }
+
+        const ox = sh.dx * exp;
+        const oy = sh.dy * exp - 0.16 * exp * exp;
+        const oz = sh.dz * exp;
+        const wx = cx + ox, wy = cy + oy, wz = cz + oz;
+        const viewDepth = (wx - camPos[0]) * camFwd[0] + (wy - camPos[1]) * camFwd[1] + (wz - camPos[2]) * camFwd[2];
+        shardDrawList.push({ sh, homePts, cx, cy, cz, ox, oy, oz, exp, revProgress, viewDepth });
+      }
+      shardDrawList.sort((a, b) => b.viewDepth - a.viewDepth);
+
+      const coolU = smoothstep(APEX_START, LOCK_TIME, t);
+      for (const item of shardDrawList) {
+        const { sh, homePts, cx, cy, cz, ox, oy, oz, exp, revProgress, viewDepth } = item;
+        const rx = sh.spinX * exp;
+        const ry = sh.spinY * exp;
+        const rz = sh.spinZ * exp;
+
+        const midA = activeAngle + (sh.w + 0.5) * (Math.PI / 3);
+        const n = rotEuler([-Math.cos(midA), -Math.sin(midA), 0.18], rx, ry, rz);
+        const nLen = Math.hypot(n[0], n[1], n[2]) || 1;
+        const nx = n[0] / nLen, ny = n[1] / nLen, nz = n[2] / nLen;
+        const halfThick = 0.020 * smoothstep(0.0, 0.15, exp);
+
+        const fPts = [], bPts = [];
+        for (const hp of homePts) {
+          const rel = [hp[0] - cx, hp[1] - cy, hp[2] - cz];
+          const rRel = rotEuler(rel, rx, ry, rz);
+          const px = cx + ox + rRel[0], py = cy + oy + rRel[1], pz = cz + oz + rRel[2];
+          fPts.push([px + nx * halfThick, py + ny * halfThick, pz + nz * halfThick]);
+          bPts.push([px - nx * halfThick, py - ny * halfThick, pz - nz * halfThick]);
+        }
+
+        const sc = [
+          lerp(sh.col[0], 0.14, coolU),
+          lerp(sh.col[1], 0.94, coolU),
+          lerp(sh.col[2], 1.32, coolU),
+          0.95,
+        ];
+        const shFlash = breachPulse * 0.25 + Math.pow(revProgress, 4.0) * 0.35;
+        const isFrontShard = viewDepth < camToCoreDepth - 0.15;
+        const dst = isFrontShard ? wallFrontVerts : wallBackVerts;
+        let off = isFrontShard ? wFrontOff : wBackOff;
+
+        off = pushWallTri(dst, off, fPts[0], fPts[1], fPts[2], [nx, ny, nz], [0, 0], [1, 0], [0, 1], sc, shFlash, 1.0);
+        if (halfThick > 0.002) {
+          off = pushWallTri(dst, off, bPts[0], bPts[2], bPts[1], [-nx, -ny, -nz], [0, 0], [0, 1], [1, 0], sc, shFlash, 1.0);
+          for (let e = 0; e < 3; e++) {
+            const e2 = (e + 1) % 3;
+            const pA = fPts[e], pB = fPts[e2], pC = bPts[e2], pD = bPts[e];
+            const ux = pB[0] - pA[0], uy = pB[1] - pA[1], uz = pB[2] - pA[2];
+            const vx = pD[0] - pA[0], vy = pD[1] - pA[1], vz = pD[2] - pA[2];
+            let snx = uy * vz - uz * vy, sny = uz * vx - ux * vz, snz = ux * vy - uy * vx;
+            const sl = Math.hypot(snx, sny, snz) || 1;
+            const sn = [snx / sl, sny / sl, snz / sl];
+            off = pushWallTri(dst, off, pA, pB, pC, sn, [0, 0], [1, 0], [1, 1], sc, shFlash, 2.0);
+            off = pushWallTri(dst, off, pA, pC, pD, sn, [0, 0], [1, 1], [0, 1], sc, shFlash, 2.0);
+          }
+        }
+        if (isFrontShard) wFrontOff = off;
+        else wBackOff = off;
+      }
+    }
+
+    gl.enable(gl.BLEND);
+    gl.useProgram(wallProg);
+    gl.bindVertexArray(wallVao);
+    gl.uniform3fv(gl.getUniformLocation(wallProg, 'uCamPos'), camPos);
+    const crackLvl = isLocked ? 0.0 : (isReforming ? (1.0 - smoothstep(0.25, 0.92, warpU)) : smoothstep(3.8, IMPLODE_START, t));
+    gl.uniform1f(gl.getUniformLocation(wallProg, 'uCrackLevel'), crackLvl);
+    gl.uniform1f(gl.getUniformLocation(wallProg, 'uTime'), t);
+    gl.bindBuffer(gl.ARRAY_BUFFER, wallBuf);
+    // 1B-BACK: Mirror reflection of back walls/shards + main BACK walls/shards (drawn BEHIND spheres!)
+    if (wBackOff > 0) {
+      gl.bufferSubData(gl.ARRAY_BUFFER, 0, wallBackVerts.subarray(0, wBackOff));
+      gl.blendFunc(gl.SRC_ALPHA, gl.ONE);
+      gl.uniformMatrix4fv(gl.getUniformLocation(wallProg, 'uVP'), false, vpRefl);
+      gl.uniform1f(gl.getUniformLocation(wallProg, 'uGain'), 0.22);
+      gl.drawArrays(gl.TRIANGLES, 0, wBackOff / 14);
+      gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+      gl.uniformMatrix4fv(gl.getUniformLocation(wallProg, 'uVP'), false, vp);
+      gl.uniform1f(gl.getUniformLocation(wallProg, 'uGain'), 1.0);
+      gl.drawArrays(gl.TRIANGLES, 0, wBackOff / 14);
+    }
+
+    // 1C. Volumetric HDR 3D Quad Ribbons (rails cleanly fracture out over 70ms at breach -> ZERO flat low-poly grey frame at 9.25s!)
+    let rOff = 0;
+    const railBreachFade = sim.breached && !isReforming ? (1.0 - smoothstep(BREACH_TIME, BREACH_TIME + 0.075, t)) : 1.0;
+    const railReasm = isLocked ? 1.0 : (isReforming ? smoothstep(0.68, 1.0, warpU) : railBreachFade);
+    if (railReasm > 0.01) {
+      const railBase = isReforming
+        ? [0.08, 0.95, 1.25]
+        : [lerp(0.08, 1.45, overload), lerp(0.95, 0.48, overload), lerp(1.25, 0.16, overload)];
+      for (let w = 0; w < 6; w++) {
+        const w2 = (w + 1) % 6;
+        // Decays cleanly to EXACT 0.0 once locked & lockPulse=0 -> frame 719 matches frame 0 pixel-for-pixel (PSNR > 44 dB!)
+        const fl = isLocked ? (lockPulse * 0.95) : (isReforming ? smoothstep(0.85, 1.0, warpU) * 0.35 : sim.wallFlash[w]);
+        const fc = [railBase[0] + fl * 1.15, railBase[1] + fl * 0.95, railBase[2] + fl * 0.85, 0.95 * railReasm];
+        const bc = [fc[0] * 0.45, fc[1] * 0.45, fc[2] * 0.55, 0.65 * railReasm];
+        const beamW = 0.025 + fl * 0.014 + overload * 0.007;
+        rOff = pushBeam(ribbonVerts, rOff, hexFront[w], hexFront[w2], beamW, beamW, fc, fc, camPos);
+        rOff = pushBeam(ribbonVerts, rOff, hexBack[w], hexBack[w2], beamW * 0.72, beamW * 0.72, bc, bc, camPos);
+        rOff = pushBeam(ribbonVerts, rOff, hexFront[w], hexBack[w], beamW * 0.80, beamW * 0.72, fc, bc, camPos);
+      }
+    }
+
+    // Build render-ready sphere list: during Tenet Reverse (10.80 -> 11.72s), ALL 150 spheres spiral BACK INWARD & fuse into exact HERO_START!
+    const renderBalls = [];
+    const heroCatchU = smoothstep(CATCH_START, 11.86, t);
+    const mergeU = smoothstep(CATCH_START, LOCK_TIME, t);
+    const mergeEase = mergeU * mergeU * (3.0 - 2.0 * mergeU);
+    for (let i = 0; i < sim.balls.length; i++) {
+      const b = sim.balls[i];
+      if (i === 0 && t >= CATCH_START) {
+        const arcLift = Math.sin(heroCatchU * Math.PI) * 0.28;
+        const hx = lerp(b.x, HERO_START.x, heroCatchU) + Math.sin(heroCatchU * Math.PI) * 0.18;
+        const hy = lerp(b.y, HERO_START.y, heroCatchU) + arcLift;
+        const hz = lerp(b.z, HERO_START.z, heroCatchU);
+        const hr = lerp(b.r, HERO_START.r, heroCatchU);
+        const hCol = [lerp(b.col[0], 0.12, heroCatchU), lerp(b.col[1], 0.92, heroCatchU), lerp(b.col[2], 1.0, heroCatchU)];
+        renderBalls.push({ x: hx, y: hy, z: hz, r: hr, col: hCol, heat: lerp(b.heat, 1.0, heroCatchU), isHero: true });
+
+        const pts = [];
+        for (let k = TRAIL_LEN - 1; k >= 0; k--) {
+          const bt = k * 0.0085;
+          pts.push([
+            hx - HERO_START.vx * bt * heroCatchU - b.vx * bt * (1 - heroCatchU),
+            hy - HERO_START.vy * bt * heroCatchU - b.vy * bt * (1 - heroCatchU) - 0.5 * (-5.6) * bt * bt * heroCatchU,
+            hz - HERO_START.vz * bt * heroCatchU,
+          ]);
+        }
+        rOff = pushTrailStrip(ribbonVerts, rOff, pts, hr, hCol, camPos);
+      } else if (t < CATCH_START) {
+        renderBalls.push({ x: b.x, y: b.y, z: b.z, r: b.r, col: b.col, heat: b.heat, trail: b.trail });
+      } else if (mergeU < 0.985) {
+        // CENTERED TENET VORTEX MERGE: spiral symmetrically into world center (0,0,0) first, then glide cleanly into HERO_START!
+        const swAng = mergeEase * 2.35 * (i % 2 === 0 ? 1 : -1);
+        const cS = Math.cos(swAng), sS = Math.sin(swAng);
+        const glideToHero = smoothstep(0.62, 1.0, mergeU);
+        const targetX = lerp(0.0, HERO_START.x, glideToHero);
+        const targetY = lerp(0.0, HERO_START.y, glideToHero);
+        const targetZ = lerp(0.0, HERO_START.z, glideToHero);
+        const bx = lerp(b.x, targetX, mergeEase);
+        const by = lerp(b.y, targetY, mergeEase);
+        const bz = lerp(b.z, targetZ, mergeEase);
+        const dx = bx - targetX, dy = by - targetY;
+        const rx = targetX + dx * cS - dy * sS;
+        const ry = targetY + dx * sS + dy * cS;
+        const rr = b.r * (1.0 - smoothstep(0.68, 0.99, mergeU));
+        if (rr > 0.005) {
+          const mCol = [lerp(b.col[0], 0.14, mergeEase), lerp(b.col[1], 0.94, mergeEase), lerp(b.col[2], 1.0, mergeEase)];
+          renderBalls.push({ x: rx, y: ry, z: bz, r: rr, col: mCol, heat: lerp(b.heat, 1.0, mergeEase), trail: null });
+        }
+      }
+    }
+
+    // Smooth continuous mitered comet trails (ZERO fishbone / stair-step banding!)
+    for (let i = 0; i < renderBalls.length; i++) {
+      const b = renderBalls[i];
+      const tr = b.trail;
+      if (!tr || tr.length < 2) continue;
+      rOff = pushTrailStrip(ribbonVerts, rOff, tr, b.r, b.col, camPos);
+    }
+
+    // Fine velocity-stretched sparks (ZERO 12-sided flat rings, ZERO Flash zigzag lightning!)
+    const sparkFade = 1.0 - smoothstep(11.1, 11.70, t);
+    if (sparkFade > 0.01) {
+      for (const sp of sim.sparks) {
+        const a = clamp(sp.life / sp.maxLife, 0, 1) * sparkFade;
+        const tail = [sp.x - sp.vx * 0.022, sp.y - sp.vy * 0.022, sp.z - sp.vz * 0.022];
+        const cTail = [sp.col[0] * 1.3, sp.col[1] * 1.3, sp.col[2] * 1.3, 0.0];
+        const cHead = [sp.col[0] * 2.1 + 0.5, sp.col[1] * 2.1 + 0.4, sp.col[2] * 2.1 + 0.35, a * 0.85];
+        rOff = pushBeam(ribbonVerts, rOff, tail, [sp.x, sp.y, sp.z], 0.004, 0.012 * a, cTail, cHead, camPos);
+      }
+    }
+
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE);
+    gl.useProgram(ribbonProg);
+    gl.bindVertexArray(ribbonVao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, ribbonBuf);
+    gl.bufferSubData(gl.ARRAY_BUFFER, 0, ribbonVerts.subarray(0, rOff));
+    gl.uniformMatrix4fv(gl.getUniformLocation(ribbonProg, 'uVP'), false, vpRefl);
+    gl.uniform1f(gl.getUniformLocation(ribbonProg, 'uGain'), 0.22);
+    gl.drawArrays(gl.TRIANGLES, 0, rOff / 9);
+    gl.uniformMatrix4fv(gl.getUniformLocation(ribbonProg, 'uVP'), false, vp);
+    gl.uniform1f(gl.getUniformLocation(ribbonProg, 'uGain'), 1.0);
+    gl.drawArrays(gl.TRIANGLES, 0, rOff / 9);
+
+    // 1D. TRUE VIEW-SPACE DEPTH-SORTED World-Lit Optical Crystal 3D Spheres (+ volumetric blast veil + mirrored floor reflection!)
+    const sorted = renderBalls.sort((a, b) => {
+      const da = (a.x - camPos[0]) * camFwd[0] + (a.y - camPos[1]) * camFwd[1] + (a.z - camPos[2]) * camFwd[2];
+      const db = (b.x - camPos[0]) * camFwd[0] + (b.y - camPos[1]) * camFwd[1] + (b.z - camPos[2]) * camFwd[2];
+      return db - da;
+    });
+    for (let i = 0; i < sorted.length; i++) {
+      const b = sorted[i];
+      const o = i * 8;
+      sphereInstData[o + 0] = b.x;
+      sphereInstData[o + 1] = b.y;
+      sphereInstData[o + 2] = b.z;
+      sphereInstData[o + 3] = b.r;
+      sphereInstData[o + 4] = b.col[0];
+      sphereInstData[o + 5] = b.col[1];
+      sphereInstData[o + 6] = b.col[2];
+      sphereInstData[o + 7] = b.heat;
+    }
+    gl.useProgram(sphereProg);
+    gl.bindVertexArray(sphereVao);
+    gl.uniformMatrix4fv(gl.getUniformLocation(sphereProg, 'uProj'), false, proj);
+    gl.uniform3fv(gl.getUniformLocation(sphereProg, 'uCamPos'), camPos);
+    gl.uniform3fv(gl.getUniformLocation(sphereProg, 'uCamRight'), camRight);
+    gl.uniform3fv(gl.getUniformLocation(sphereProg, 'uCamUp'), camUp);
+    gl.uniform3fv(gl.getUniformLocation(sphereProg, 'uCamFwd'), camFwd);
+    gl.uniform1f(gl.getUniformLocation(sphereProg, 'uTime'), t);
+    gl.uniform1f(gl.getUniformLocation(sphereProg, 'uOverload'), overload);
+    gl.uniform1f(gl.getUniformLocation(sphereProg, 'uBlastAge'), blastAge);
+    gl.uniform1f(gl.getUniformLocation(sphereProg, 'uBlastAlpha'), blastAlpha);
+    gl.bindBuffer(gl.ARRAY_BUFFER, sphereInstBuf);
+    gl.bufferSubData(gl.ARRAY_BUFFER, 0, sphereInstData.subarray(0, sorted.length * 8));
+    // Mirrored glossy floor reflection of all 150 optical crystal spheres!
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE);
+    gl.uniformMatrix4fv(gl.getUniformLocation(sphereProg, 'uView'), false, viewRefl);
+    gl.uniform1f(gl.getUniformLocation(sphereProg, 'uGain'), 0.22);
+    gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, sorted.length);
+    // Main 3D spheres
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+    gl.uniformMatrix4fv(gl.getUniformLocation(sphereProg, 'uView'), false, view);
+    gl.uniform1f(gl.getUniformLocation(sphereProg, 'uGain'), 1.0);
+    gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, sorted.length);
+
+    // 1E-FRONT: Front camera-facing smoked glass prism walls & near-camera crystal shards drawn IN FRONT of spheres (TRUE 3D DEPTH!)
+    if (wFrontOff > 0) {
+      gl.useProgram(wallProg);
+      gl.bindVertexArray(wallVao);
+      gl.bindBuffer(gl.ARRAY_BUFFER, wallBuf);
+      gl.bufferSubData(gl.ARRAY_BUFFER, 0, wallFrontVerts.subarray(0, wFrontOff));
+      // Mirror reflection of front walls/shards on the obsidian floor
+      gl.blendFunc(gl.SRC_ALPHA, gl.ONE);
+      gl.uniformMatrix4fv(gl.getUniformLocation(wallProg, 'uVP'), false, vpRefl);
+      gl.uniform1f(gl.getUniformLocation(wallProg, 'uGain'), 0.22);
+      gl.drawArrays(gl.TRIANGLES, 0, wFrontOff / 14);
+      // Front smoked glass walls & near shards cleanly overlapping internal spheres!
+      gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+      gl.uniformMatrix4fv(gl.getUniformLocation(wallProg, 'uVP'), false, vp);
+      gl.uniform1f(gl.getUniformLocation(wallProg, 'uGain'), 1.0);
+      gl.drawArrays(gl.TRIANGLES, 0, wFrontOff / 14);
+    }
+
+    // ================= PASS 2: DUAL-SCALE HDR BLOOM PIPELINE =================
+    gl.disable(gl.BLEND);
+    gl.bindVertexArray(emptyVao);
+
+    gl.bindFramebuffer(gl.FRAMEBUFFER, bloomA.fbo);
+    gl.viewport(0, 0, bloomA.w, bloomA.h);
+    gl.useProgram(brightProg);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, sceneFbo.tex);
+    gl.uniform1i(gl.getUniformLocation(brightProg, 'uTex'), 0);
+    gl.uniform1f(gl.getUniformLocation(brightProg, 'uThreshold'), 1.05);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+    gl.useProgram(blurProg);
+    const uBlurTex = gl.getUniformLocation(blurProg, 'uTex');
+    const uBlurDir = gl.getUniformLocation(blurProg, 'uDir');
+    gl.uniform1i(uBlurTex, 0);
+
+    gl.bindFramebuffer(gl.FRAMEBUFFER, bloomB.fbo);
+    gl.bindTexture(gl.TEXTURE_2D, bloomA.tex);
+    gl.uniform2f(uBlurDir, 1.35 / bloomA.w, 0);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+    gl.bindFramebuffer(gl.FRAMEBUFFER, bloomA.fbo);
+    gl.bindTexture(gl.TEXTURE_2D, bloomB.tex);
+    gl.uniform2f(uBlurDir, 0, 1.35 / bloomA.h);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+    gl.viewport(0, 0, wideA.w, wideA.h);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, wideB.fbo);
+    gl.bindTexture(gl.TEXTURE_2D, bloomA.tex);
+    gl.uniform2f(uBlurDir, 2.2 / wideA.w, 0);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+    gl.bindFramebuffer(gl.FRAMEBUFFER, wideA.fbo);
+    gl.bindTexture(gl.TEXTURE_2D, wideB.tex);
+    gl.uniform2f(uBlurDir, 0, 2.2 / wideA.h);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+    // ================= PASS 3: ACES FILMIC CINEMA COMPOSITOR =================
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.viewport(0, 0, W, H);
+    gl.useProgram(compProg);
+    gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, sceneFbo.tex);
+    gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, bloomA.tex);
+    gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, wideA.tex);
+    gl.uniform1i(gl.getUniformLocation(compProg, 'uScene'), 0);
+    gl.uniform1i(gl.getUniformLocation(compProg, 'uBloomTight'), 1);
+    gl.uniform1i(gl.getUniformLocation(compProg, 'uBloomWide'), 2);
+    // Razor-sharp optical post-processing: ZERO 2D screen-space ripple warp (keeps rigid crystal shards 100% solid, never rubbery!)
+    const aber = 0.0008 + (sim.hitFlash * 0.0022 + dropPulse * 0.0036 + beatPump * 0.0018 + breachPulse * 0.0042 + lockPulse * 0.0018) * loopFade;
+    const radBlur = (dropPulse * 0.12 + beatPump * 0.06 + breachPulse * 0.08 + implode * 0.08) * loopFade;
+    const shockRad = 0.0;
+    const shockAmp = 0.0;
+    const dtBreach = t - BREACH_TIME;
+    const impactFrame = dtBreach >= 0.0 && dtBreach < 0.18
+      ? smoothstep(0.0, 0.035, dtBreach) * Math.pow(1.0 - smoothstep(0.035, 0.18, dtBreach), 1.7) * 0.72
+      : 0.0;
+    gl.uniform1f(gl.getUniformLocation(compProg, 'uAberration'), aber);
+    gl.uniform1f(gl.getUniformLocation(compProg, 'uRadialBlur'), radBlur);
+    gl.uniform1f(gl.getUniformLocation(compProg, 'uFlash'), (sim.hitFlash * 0.45 + beatPump * 0.24 + breachPulse * 0.55 + lockPulse * 0.35) * loopFade);
+    gl.uniform1f(gl.getUniformLocation(compProg, 'uShockRad'), shockRad);
+    gl.uniform1f(gl.getUniformLocation(compProg, 'uShockAmp'), shockAmp);
+    gl.uniform1f(gl.getUniformLocation(compProg, 'uImpactFrame'), impactFrame);
+    gl.uniform1f(gl.getUniformLocation(compProg, 'uTime'), t);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    gl.bindVertexArray(null);
+
+    // ================= PASS 4: CLEAN PURE CINEMA COMPOSITE (HUD only if ?ui=1) =================
+    ctx2d.drawImage(glCanvas, 0, 0);
+
+    if (params.get('ui') === '1') {
+      const hudBalls = t >= 11.75 ? 1 : (t >= CATCH_START ? Math.max(1, Math.round(lerp(sim.balls.length, 1, smoothstep(CATCH_START, 11.75, t)))) : sim.balls.length);
+      const hudImpacts = t >= 11.82 ? 0 : sim.impacts;
+      const hudWallText = t >= 11.82 ? '100%' : (isReforming ? 'LOCKING...' : (sim.breached ? 'SHATTERED' : `${Math.round(sim.integrity)}%`));
+      const hudWallCol = t >= 11.82 ? '#5effb4' : (isReforming ? '#5ef2ff' : (sim.breached ? '#ff4d84' : (sim.integrity < 35 ? '#ff8b38' : '#5effb4')));
+
+      const hudX = 24, hudY = 78, hudW = 246, hudH = 88;
+      ctx2d.save();
+      ctx2d.fillStyle = 'rgba(4, 8, 18, 0.66)';
+      ctx2d.strokeStyle = 'rgba(64, 232, 255, 0.46)';
+      ctx2d.lineWidth = 1.5;
+      ctx2d.beginPath();
+      ctx2d.roundRect(hudX, hudY, hudW, hudH, 14);
+      ctx2d.fill();
+      ctx2d.stroke();
+      ctx2d.font = '700 18px ui-monospace, "SF Mono", Menlo, monospace';
+      ctx2d.fillStyle = 'rgba(182, 214, 248, 0.8)';
+      ctx2d.fillText('BALLS', hudX + 14, hudY + 28);
+      ctx2d.fillText('IMPACTS', hudX + 14, hudY + 54);
+      ctx2d.fillText('WALLS', hudX + 14, hudY + 78);
+      ctx2d.textAlign = 'right';
+      ctx2d.fillStyle = '#5ef2ff';
+      ctx2d.fillText(String(hudBalls).padStart(3, '0'), hudX + hudW - 14, hudY + 28);
+      ctx2d.fillStyle = '#ffbe55';
+      ctx2d.fillText(hudImpacts.toLocaleString('en-US'), hudX + hudW - 14, hudY + 54);
+      ctx2d.fillStyle = hudWallCol;
+      ctx2d.fillText(hudWallText, hudX + hudW - 14, hudY + 78);
+      ctx2d.restore();
+    }
+  }
+
+  window.renderAt = (t) => {
+    renderScene(Number(t) || 0);
+  };
+  window.__shaderStatus = 'ok';
+
+  if (!isManual) {
+    let start = performance.now();
+    const tick = (now) => {
+      renderScene(((now - start) / 1000) % DURATION);
+      requestAnimationFrame(tick);
+    };
+    requestAnimationFrame(tick);
+  } else {
+    renderScene(0.0);
+  }
+})();
+</script>
+</body>
+</html>

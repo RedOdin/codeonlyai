@@ -3,28 +3,26 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>CodeOnly AI — Live WebGL2 AI Code Battles &amp; Prompts</title>
-<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%2305060b'/%3E%3Ccircle cx='32' cy='32' r='22' fill='none' stroke='%2367e8ff' stroke-width='4'/%3E%3Ccircle cx='32' cy='32' r='11' fill='%23000' stroke='%23ff9c42' stroke-width='3'/%3E%3C/svg%3E">
-<meta name="description" content="Two AI models. One prompt. Pure WebGL2 / GLSL code — zero AI video generators. Run the live code right in your browser and copy the exact prompts.">
+<title>CodeOnly AI — Live WebGL2 Demos, Shaders &amp; Prompts</title>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cdefs%3E%3ClinearGradient id='r' x1='0' y1='0' x2='64' y2='64' gradientUnits='userSpaceOnUse'%3E%3Cstop offset='0' stop-color='%2316d9ff'/%3E%3Cstop offset='1' stop-color='%23ff8c32'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='64' height='64' rx='18' fill='%2303060d'/%3E%3Crect x='3' y='3' width='58' height='58' rx='15' fill='none' stroke='url(%23r)' stroke-width='3'/%3E%3Cpath d='M23 21 L12 32 L23 43' stroke='%235ce1ff' stroke-width='5' stroke-linecap='round' stroke-linejoin='round' fill='none'/%3E%3Cpath d='M36 16 L28 48' stroke='%23ffffff' stroke-width='4.5' stroke-linecap='round'/%3E%3Cpath d='M41 21 L52 32 L41 43' stroke='%23ffb84d' stroke-width='5' stroke-linecap='round' stroke-linejoin='round' fill='none'/%3E%3C/svg%3E">
+<meta name="description" content="1 Prompt. Pure WebGL2 / GLSL code — zero AI video generators. Run every simulation live on your GPU and copy the exact prompts.">
 <style>
   :root {
-    --bg: #05060b;
-    --panel: rgba(13, 16, 28, 0.86);
+    --bg: #03050a;
+    --panel: rgba(10, 14, 24, 0.88);
     --border: rgba(255, 255, 255, 0.11);
     --text: #f3f6fc;
     --muted: rgba(206, 218, 240, 0.72);
-    --cyan: #67e8ff;
-    --amber: #ff9c42;
-    --purple: #9e7bff;
+    --cyan: #2be0ff;
+    --amber: #ffaa3c;
   }
   * { box-sizing: border-box; margin: 0; padding: 0; }
   html { scroll-behavior: smooth; }
   body {
     min-height: 100vh;
     background:
-      radial-gradient(900px 520px at 16% 0%, rgba(103, 232, 255, 0.13), transparent 62%),
-      radial-gradient(850px 520px at 84% 8%, rgba(255, 156, 66, 0.12), transparent 60%),
-      radial-gradient(1000px 680px at 50% 100%, rgba(158, 123, 255, 0.08), transparent 62%),
+      radial-gradient(960px 540px at 14% 0%, rgba(43, 224, 255, 0.12), transparent 60%),
+      radial-gradient(900px 540px at 86% 6%, rgba(255, 170, 60, 0.11), transparent 58%),
       var(--bg);
     color: var(--text);
     font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", Inter, Roboto, sans-serif;
@@ -35,6 +33,9 @@
     max-width: 1180px;
     margin: 0 auto;
     padding: 36px 20px 64px;
+    display: flex;
+    flex-direction: column;
+    gap: 26px;
   }
   header {
     display: flex;
@@ -42,7 +43,19 @@
     align-items: center;
     text-align: center;
     gap: 14px;
-    margin-bottom: 34px;
+    margin-bottom: 6px;
+  }
+  .brand-lockup {
+    display: inline-flex;
+    align-items: center;
+    gap: 16px;
+  }
+  .brand-logo {
+    width: 60px;
+    height: 60px;
+    border-radius: 50%;
+    object-fit: cover;
+    box-shadow: 0 0 28px rgba(43, 224, 255, 0.25);
   }
   .badge {
     display: inline-flex;
@@ -50,20 +63,25 @@
     gap: 8px;
     padding: 7px 16px;
     border-radius: 999px;
-    border: 1px solid rgba(103, 232, 255, 0.3);
-    background: rgba(103, 232, 255, 0.08);
-    color: var(--cyan);
+    border: 1px solid rgba(43, 224, 255, 0.34);
+    background: rgba(43, 224, 255, 0.08);
+    color: #c8f5ff;
     font-size: 13px;
     font-weight: 700;
-    letter-spacing: 0.04em;
+    letter-spacing: 0.06em;
     text-transform: uppercase;
   }
   h1 {
-    font-size: clamp(32px, 5vw, 52px);
-    font-weight: 800;
-    letter-spacing: -0.03em;
+    font-size: clamp(32px, 5vw, 50px);
+    font-weight: 900;
+    letter-spacing: -0.02em;
     line-height: 1.05;
     background: linear-gradient(180deg, #ffffff 0%, #c8d7f5 100%);
+    -webkit-background-clip: text;
+    -webkit-text-fill-color: transparent;
+  }
+  h1 span {
+    background: linear-gradient(125deg, #2be0ff 0%, #9df2ff 36%, #ffd166 74%, #ff8224 100%);
     -webkit-background-clip: text;
     -webkit-text-fill-color: transparent;
   }
@@ -77,7 +95,7 @@
     flex-wrap: wrap;
     justify-content: center;
     gap: 10px;
-    margin-top: 4px;
+    margin-top: 2px;
   }
   .btn {
     display: inline-flex;
@@ -101,19 +119,19 @@
   }
   .btn:active { transform: translateY(1px); }
   .btn-primary {
-    background: linear-gradient(135deg, rgba(103, 232, 255, 0.22), rgba(158, 123, 255, 0.22));
-    border-color: rgba(103, 232, 255, 0.45);
+    background: linear-gradient(135deg, rgba(43, 224, 255, 0.20), rgba(255, 170, 60, 0.20));
+    border-color: rgba(43, 224, 255, 0.45);
     color: #ffffff;
   }
   .btn-primary:hover {
-    background: linear-gradient(135deg, rgba(103, 232, 255, 0.32), rgba(158, 123, 255, 0.32));
+    background: linear-gradient(135deg, rgba(43, 224, 255, 0.30), rgba(255, 170, 60, 0.30));
   }
   .card {
     background: var(--panel);
     border: 1px solid var(--border);
     border-radius: 20px;
     padding: 22px;
-    box-shadow: 0 24px 70px rgba(0, 0, 0, 0.55);
+    box-shadow: 0 24px 70px rgba(0, 0, 0, 0.58);
     backdrop-filter: blur(12px);
   }
   .ep-head {
@@ -141,7 +159,7 @@
     gap: 10px;
     padding: 12px 14px;
     border-radius: 14px;
-    background: rgba(5, 7, 14, 0.72);
+    background: rgba(3, 5, 11, 0.78);
     border: 1px solid var(--border);
     margin-bottom: 18px;
   }
@@ -171,8 +189,14 @@
     grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 16px;
   }
-  @media (max-width: 820px) {
-    .grid { grid-template-columns: 1fr; }
+  .grid-solo {
+    display: grid;
+    grid-template-columns: minmax(0, 440px) minmax(0, 1fr);
+    gap: 18px;
+    align-items: start;
+  }
+  @media (max-width: 860px) {
+    .grid, .grid-solo { grid-template-columns: 1fr; }
   }
   .scene-box {
     display: flex;
@@ -218,6 +242,10 @@
     background: #000;
     border: 1px solid rgba(255, 255, 255, 0.08);
   }
+  .frame-wrap.portrait {
+    aspect-ratio: 9 / 14;
+    max-height: 540px;
+  }
   iframe {
     width: 100%;
     height: 100%;
@@ -242,6 +270,11 @@
     padding-top: 20px;
     border-top: 1px solid var(--border);
   }
+  .prompt-section.inline {
+    margin-top: 0;
+    padding-top: 0;
+    border-top: 0;
+  }
   .prompt-head {
     display: flex;
     flex-wrap: wrap;
@@ -258,18 +291,17 @@
     white-space: pre-wrap;
     word-break: break-word;
     font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-    font-size: 13px;
+    font-size: 12.5px;
     line-height: 1.55;
-    padding: 16px;
+    padding: 15px;
     border-radius: 12px;
-    background: rgba(3, 4, 9, 0.9);
+    background: rgba(3, 4, 9, 0.92);
     border: 1px solid var(--border);
     color: #dce6fa;
-    max-height: 360px;
+    max-height: 440px;
     overflow: auto;
   }
   footer {
-    margin-top: 24px;
     text-align: center;
     display: flex;
     flex-direction: column;
@@ -277,7 +309,7 @@
     gap: 12px;
     padding: 26px 20px;
     border-radius: 18px;
-    background: rgba(13, 16, 28, 0.65);
+    background: rgba(10, 14, 24, 0.72);
     border: 1px solid var(--border);
   }
   footer p {
@@ -299,8 +331,11 @@
 <div class="wrap">
   <header>
     <div class="badge">1 Prompt &middot; Pure Code &middot; 0 AI Video Generators</div>
-    <h1>CodeOnly AI</h1>
-    <p class="lead">Every scene below renders live on your GPU right now (WebGL2 / GLSL). Zero Sora, Kling, or stock footage. One exact prompt, zero follow-ups — pure code written by AI models.</p>
+    <div class="brand-lockup">
+      <img class="brand-logo" src="avatar.png" alt="CodeOnly AI logo">
+      <h1>CODE ONLY <span>AI</span></h1>
+    </div>
+    <p class="lead">Every scene below renders live on your GPU right now (WebGL2 / GLSL). Zero Sora, Kling, textures, or stock footage. Run the demos in your browser and copy the exact prompts.</p>
     <div class="socials">
       <a class="btn" href="https://www.youtube.com/@codeonlyai" target="_blank" rel="noopener">YouTube Shorts &#8599;</a>
       <a class="btn" href="https://www.tiktok.com/@codeonlyai" target="_blank" rel="noopener">TikTok &#8599;</a>
@@ -308,58 +343,110 @@
     </div>
   </header>
 
-  <main class="card">
+  <!-- EPISODE 002 -->
+  <section class="card" id="ep002" data-episode>
+    <div class="ep-head">
+      <div class="ep-title">Episode 002 &mdash; Hexagon Chaos Engine (1 &rarr; 150 Balls)</div>
+      <div class="ep-meta">Pure WebGL2 3D Glass Physics &middot; Seamless 12.0s Loop</div>
+    </div>
+
+    <div class="controls">
+      <button class="btn btn-primary" data-play type="button">Pause</button>
+      <button class="btn" data-replay type="button">Replay 0:00</button>
+      <button class="btn" data-jump="9.24" type="button">Jump to 0% Breach (9.24s)</button>
+      <div class="scrubber-wrap">
+        <input data-scrubber type="range" min="0" max="12" step="0.05" value="0" aria-label="Episode 002 timeline">
+        <span class="timer" data-timer>00:00.0 / 00:12.0</span>
+      </div>
+    </div>
+
+    <div class="grid-solo">
+      <div class="scene-box">
+        <div class="scene-top">
+          <div class="model-tag"><span class="dot dot-cyan"></span>Gemini &middot; Single HTML File</div>
+          <span class="status" data-status>Loading shader&hellip;</span>
+        </div>
+        <div class="frame-wrap portrait">
+          <iframe data-scene src="episodes/002-hexagon-chaos/gemini-4-neon.html?manual=1&amp;ui=0" title="Hexagon Chaos Engine Live WebGL2" loading="eager"></iframe>
+        </div>
+        <div class="scene-actions">
+          <a class="btn btn-primary" href="episodes/002-hexagon-chaos/gemini-4-neon.html" target="_blank" rel="noopener">Open Fullscreen &#8599;</a>
+          <a class="btn" href="https://github.com/RedOdin/codeonlyai/blob/main/episodes/002-hexagon-chaos/gemini-4-neon.html" target="_blank" rel="noopener">View Source &lt;/&gt;</a>
+        </div>
+      </div>
+
+      <div class="prompt-section inline">
+        <div class="prompt-head">
+          <h3>Exact Prompt (Episode 002)</h3>
+          <button class="btn btn-primary" data-copy="prompt002" type="button">Copy Exact Prompt</button>
+        </div>
+        <pre id="prompt002">Create a single self-contained HTML file rendering a 12-second, 60fps cinematic 3D physics animation titled "Hexagon Chaos Engine" in one unbroken shot, using pure code only (WebGL2 / GLSL shaders / Canvas, zero external assets, zero external libraries/CDNs, zero stock footage, zero AI video generators).
+
+Core Concept:
+A luminous 3D spinning crystalline neon hexagon (extruded hexagonal prism with real 3D perspective, depth, glass reflections, and glowing beveled edges) containing heavy solid optical crystal glass spheres (refractive solid crystal marbles with dark total-internal-reflection depth, focused caustic light crescents, crisp studio window reflections, and razor-sharp specular glints) under real gravity, rotating wall momentum transfer, and ball-to-ball collisions.
+
+Visual &amp; Timing Arc (0.0s to 12.0s):
+- 0.0s - 0.28s (Instant Hook): Frame 0.0s is immediately bright, large, and in high-speed motion inside a dark obsidian 3D studio with a glossy reflective floor.
+- 0.28s - 8.45s (Cloning Cascade to Overload): Wall impacts exponentially multiply crystal spheres up to 150 solid glass spheres as wall integrity drops from 100% to 0%, shifting from electric cyan to molten amber with glowing fracture cracks.
+- 8.45s - 10.82s (Implosion -&gt; 3D Volumetric Raymarched Detonation -&gt; Zero-G Stop): Gravitational implosion pulls all spheres into a core, followed at 9.24s by a true 3D volumetric fire-and-smoke explosion shattering the 6 glass walls into 72 extruded 3D glass shards blooming outward in slow motion until a complete suspended Zero-G stop in mid-air (10.50s - 10.82s).
+- 10.82s - 12.0s (Seamless Infinite Loop): Time reverses — all 72 glass shards and 150 spheres smoothly rewind and magnetically snap back together into the exact intact glowing hexagon at t=0.0s.</pre>
+      </div>
+    </div>
+  </section>
+
+  <!-- EPISODE 001 -->
+  <section class="card" id="ep001" data-episode>
     <div class="ep-head">
       <div class="ep-title">Episode 001 &mdash; Birth of a Black Hole</div>
       <div class="ep-meta">Gemini Neon vs Claude Opus &middot; 12.0s Real-Time WebGL2</div>
     </div>
 
     <div class="controls">
-      <button class="btn btn-primary" id="playBtn" type="button">Pause</button>
-      <button class="btn" id="replayBtn" type="button">Replay 0:00</button>
-      <button class="btn" id="dropBtn" type="button">Jump to Drop (3.5s)</button>
+      <button class="btn btn-primary" data-play type="button">Pause</button>
+      <button class="btn" data-replay type="button">Replay 0:00</button>
+      <button class="btn" data-jump="3.5" type="button">Jump to Drop (3.5s)</button>
       <div class="scrubber-wrap">
-        <input id="scrubber" type="range" min="0" max="12" step="0.05" value="0" aria-label="Timeline scrubber">
-        <span class="timer" id="timerLabel">00:00.0 / 00:12.0</span>
+        <input data-scrubber type="range" min="0" max="12" step="0.05" value="0" aria-label="Episode 001 timeline">
+        <span class="timer" data-timer>00:00.0 / 00:12.0</span>
       </div>
     </div>
 
     <div class="grid">
-      <section class="scene-box">
+      <div class="scene-box">
         <div class="scene-top">
           <div class="model-tag"><span class="dot dot-cyan"></span>TOP &middot; Gemini Neon</div>
-          <span class="status" id="statusA">Loading shader&hellip;</span>
+          <span class="status" data-status>Loading shader&hellip;</span>
         </div>
         <div class="frame-wrap">
-          <iframe id="frameA" src="episodes/001-black-hole/gemini-neon.html?manual=1&amp;ui=0" title="Gemini Neon Black Hole WebGL2" loading="eager"></iframe>
+          <iframe data-scene src="episodes/001-black-hole/gemini-neon.html?manual=1&amp;ui=0" title="Gemini Neon Black Hole WebGL2" loading="lazy"></iframe>
         </div>
         <div class="scene-actions">
           <a class="btn btn-primary" href="episodes/001-black-hole/gemini-neon.html" target="_blank" rel="noopener">Open Fullscreen + Sound &#8599;</a>
           <a class="btn" href="https://github.com/RedOdin/codeonlyai/blob/main/episodes/001-black-hole/gemini-neon.html" target="_blank" rel="noopener">View Source &lt;/&gt;</a>
         </div>
-      </section>
+      </div>
 
-      <section class="scene-box">
+      <div class="scene-box">
         <div class="scene-top">
           <div class="model-tag"><span class="dot dot-amber"></span>BOTTOM &middot; Claude Opus</div>
-          <span class="status" id="statusB">Loading shader&hellip;</span>
+          <span class="status" data-status>Loading shader&hellip;</span>
         </div>
         <div class="frame-wrap">
-          <iframe id="frameB" src="episodes/001-black-hole/claude-opus-5-5.html?manual=1&amp;ui=0" title="Claude Opus Black Hole WebGL2" loading="eager"></iframe>
+          <iframe data-scene src="episodes/001-black-hole/claude-opus-5-5.html?manual=1&amp;ui=0" title="Claude Opus Black Hole WebGL2" loading="lazy"></iframe>
         </div>
         <div class="scene-actions">
           <a class="btn btn-primary" href="episodes/001-black-hole/claude-opus-5-5.html" target="_blank" rel="noopener">Open Fullscreen + Sound &#8599;</a>
           <a class="btn" href="https://github.com/RedOdin/codeonlyai/blob/main/episodes/001-black-hole/claude-opus-5-5.html" target="_blank" rel="noopener">View Source &lt;/&gt;</a>
         </div>
-      </section>
+      </div>
     </div>
 
-    <section class="prompt-section">
+    <div class="prompt-section">
       <div class="prompt-head">
-        <h3>Exact Prompt (0 follow-ups)</h3>
-        <button class="btn btn-primary" id="copyBtn" type="button">Copy Exact Prompt</button>
+        <h3>Exact Prompt (Episode 001 &mdash; 0 follow-ups)</h3>
+        <button class="btn btn-primary" data-copy="prompt001" type="button">Copy Exact Prompt</button>
       </div>
-      <pre id="promptText">Create a single self-contained HTML file rendering a 12-second cinematic 60fps animation titled "Birth of a Black Hole" in one unbroken shot, using pure code only (WebGL2 GLSL shaders / Canvas, zero external assets, zero stock footage, zero AI video generators).
+      <pre id="prompt001">Create a single self-contained HTML file rendering a 12-second cinematic 60fps animation titled "Birth of a Black Hole" in one unbroken shot, using pure code only (WebGL2 GLSL shaders / Canvas, zero external assets, zero stock footage, zero AI video generators).
 
 Visual arc (0-12s):
 - 0-3s: A blazing, turbulent golden-orange dying star suspended in deep starry nebula space, surrounded by volumetric cosmic dust and solar corona rays. Gravitational ripples begin warping the background stars as the core compresses.
@@ -370,12 +457,12 @@ Visual arc (0-12s):
 Also synthesize synchronized procedural stereo cosmic audio in pure code (deep sub-bass drone, tension sweep, brief pre-impact silence, resonant supernova boom, swelling warm harmonic chord + plasma shimmer).
 
 Technical contract: expose window.renderAt(t) (t in seconds, 0..12) for deterministic frame capture and also auto-play smoothly via requestAnimationFrame when opened in a browser.</pre>
-    </section>
-  </main>
+    </div>
+  </section>
 
   <footer>
     <h3>Get weekly prompts &amp; live code</h3>
-    <p>Want each new battle prompt and runnable HTML source sent straight to your inbox? Drop a quick email and we&rsquo;ll add you to the weekly list.</p>
+    <p>Want each new prompt and runnable HTML source sent straight to your inbox? Drop a quick email and we&rsquo;ll add you to the weekly list.</p>
     <a class="btn btn-primary" href="mailto:codeonlyai@gmail.com?subject=CodeOnly%20AI%20Weekly%20Prompts">Request Weekly Prompts &#9993;</a>
     <div class="mail-note">Sponsorships &amp; collabs: <a href="mailto:codeonlyai@gmail.com">codeonlyai@gmail.com</a></div>
   </footer>
@@ -384,103 +471,104 @@ Technical contract: expose window.renderAt(t) (t in seconds, 0..12) for determin
 <script>
 (() => {
   const DURATION = 12.0;
-  const frameA = document.getElementById('frameA');
-  const frameB = document.getElementById('frameB');
-  const statusA = document.getElementById('statusA');
-  const statusB = document.getElementById('statusB');
-  const playBtn = document.getElementById('playBtn');
-  const replayBtn = document.getElementById('replayBtn');
-  const dropBtn = document.getElementById('dropBtn');
-  const scrubber = document.getElementById('scrubber');
-  const timerLabel = document.getElementById('timerLabel');
-  const copyBtn = document.getElementById('copyBtn');
-  const promptText = document.getElementById('promptText');
-
-  let playing = true;
-  let simTime = 0;
-  let lastNow = performance.now();
 
   function formatTime(sec) {
     return `00:${sec.toFixed(1).padStart(4, '0')} / 00:${DURATION.toFixed(1).padStart(4, '0')}`;
   }
 
-  function renderIframe(frame, statusEl, t) {
-    try {
-      const w = frame.contentWindow;
-      if (w && typeof w.renderAt === 'function') {
-        w.renderAt(t);
-        if (statusEl.textContent !== 'Live WebGL2') {
-          statusEl.textContent = w.__shaderStatus === 'ok' ? 'Live WebGL2' : (w.__shaderStatus || 'Ready');
-        }
+  document.querySelectorAll('[data-copy]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const target = document.getElementById(btn.getAttribute('data-copy'));
+      if (!target) return;
+      const text = target.textContent;
+      try {
+        await navigator.clipboard.writeText(text);
+      } catch (_) {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand('copy');
+        ta.remove();
       }
-    } catch (_) {
-      statusEl.textContent = 'Loading…';
+      const prev = btn.textContent;
+      btn.textContent = 'Copied!';
+      setTimeout(() => { btn.textContent = prev; }, 1600);
+    });
+  });
+
+  const controllers = [];
+
+  document.querySelectorAll('[data-episode]').forEach((section) => {
+    const playBtn = section.querySelector('[data-play]');
+    const replayBtn = section.querySelector('[data-replay]');
+    const jumpBtn = section.querySelector('[data-jump]');
+    const scrubber = section.querySelector('[data-scrubber]');
+    const timerLabel = section.querySelector('[data-timer]');
+    const boxes = [...section.querySelectorAll('.scene-box')].map((box) => ({
+      frame: box.querySelector('[data-scene]'),
+      status: box.querySelector('[data-status]'),
+    }));
+
+    const state = { playing: true, simTime: 0, lastNow: performance.now() };
+
+    function renderBox(box, t) {
+      try {
+        const w = box.frame.contentWindow;
+        if (w && typeof w.renderAt === 'function') {
+          w.renderAt(t);
+          if (box.status.textContent !== 'Live WebGL2') {
+            box.status.textContent = w.__shaderStatus === 'ok' ? 'Live WebGL2' : (w.__shaderStatus || 'Ready');
+          }
+        }
+      } catch (_) {
+        box.status.textContent = 'Loading…';
+      }
     }
-  }
 
-  function renderAll(t) {
-    const clamped = ((t % DURATION) + DURATION) % DURATION;
-    simTime = clamped;
-    scrubber.value = clamped.toFixed(2);
-    timerLabel.textContent = formatTime(clamped);
-    renderIframe(frameA, statusA, clamped);
-    renderIframe(frameB, statusB, clamped);
-  }
-
-  window.__setHubTime = (t) => {
-    playing = false;
-    playBtn.textContent = 'Play';
-    renderAll(t);
-  };
-
-  frameA.addEventListener('load', () => renderIframe(frameA, statusA, simTime));
-  frameB.addEventListener('load', () => renderIframe(frameB, statusB, simTime));
-
-  playBtn.addEventListener('click', () => {
-    playing = !playing;
-    playBtn.textContent = playing ? 'Pause' : 'Play';
-    lastNow = performance.now();
-  });
-
-  replayBtn.addEventListener('click', () => {
-    playing = true;
-    playBtn.textContent = 'Pause';
-    lastNow = performance.now();
-    renderAll(0);
-  });
-
-  dropBtn.addEventListener('click', () => {
-    lastNow = performance.now();
-    renderAll(3.5);
-  });
-
-  scrubber.addEventListener('input', () => {
-    lastNow = performance.now();
-    renderAll(parseFloat(scrubber.value));
-  });
-
-  copyBtn.addEventListener('click', async () => {
-    const text = promptText.textContent;
-    try {
-      await navigator.clipboard.writeText(text);
-    } catch (_) {
-      const ta = document.createElement('textarea');
-      ta.value = text;
-      document.body.appendChild(ta);
-      ta.select();
-      document.execCommand('copy');
-      ta.remove();
+    function renderAll(t) {
+      const clamped = ((t % DURATION) + DURATION) % DURATION;
+      state.simTime = clamped;
+      scrubber.value = clamped.toFixed(2);
+      timerLabel.textContent = formatTime(clamped);
+      boxes.forEach((b) => renderBox(b, clamped));
     }
-    const prev = copyBtn.textContent;
-    copyBtn.textContent = 'Copied!';
-    setTimeout(() => { copyBtn.textContent = prev; }, 1600);
+
+    boxes.forEach((b) => b.frame.addEventListener('load', () => renderBox(b, state.simTime)));
+
+    playBtn.addEventListener('click', () => {
+      state.playing = !state.playing;
+      playBtn.textContent = state.playing ? 'Pause' : 'Play';
+      state.lastNow = performance.now();
+    });
+
+    replayBtn.addEventListener('click', () => {
+      state.playing = true;
+      playBtn.textContent = 'Pause';
+      state.lastNow = performance.now();
+      renderAll(0);
+    });
+
+    if (jumpBtn) {
+      jumpBtn.addEventListener('click', () => {
+        state.lastNow = performance.now();
+        renderAll(parseFloat(jumpBtn.getAttribute('data-jump')) || 0);
+      });
+    }
+
+    scrubber.addEventListener('input', () => {
+      state.lastNow = performance.now();
+      renderAll(parseFloat(scrubber.value));
+    });
+
+    controllers.push({ state, renderAll });
   });
 
   function tick(now) {
-    const dt = Math.min(0.1, (now - lastNow) / 1000);
-    lastNow = now;
-    if (playing) {
-      renderAll(simTime + dt);
+    for (const c of controllers) {
+      const dt = Math.min(0.1, (now - c.state.lastNow) / 1000);
+      c.state.lastNow = now;
+      if (c.state.playing) c.renderAll(c.state.simTime + dt);
     }
     requestAnimationFrame(tick);
   }
