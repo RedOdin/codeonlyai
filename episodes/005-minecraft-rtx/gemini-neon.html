@@ -1,0 +1,2738 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1.0">
+<title>Minecraft RTX in Pure Code</title>
+<style>
+  html, body {
+    width: 100vw;
+    height: 100vh;
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+    background: #5aa8ff;
+  }
+  canvas {
+    display: block;
+    width: 100vw;
+    height: 100vh;
+  }
+</style>
+</head>
+<body>
+<canvas id="glcanvas"></canvas>
+<script>
+(() => {
+  'use strict';
+
+  const params = new URLSearchParams(window.location.search);
+  const MANUAL = params.get('manual') === '1';
+  const paramW = parseInt(params.get('w') || '0', 10);
+  const paramH = parseInt(params.get('h') || '0', 10);
+
+  const canvas = document.getElementById('glcanvas');
+  const dpr = MANUAL ? 1 : Math.min(window.devicePixelRatio || 1, 2);
+  let W = paramW > 0 ? paramW : Math.max(1, Math.floor(window.innerWidth * dpr));
+  let H = paramH > 0 ? paramH : Math.max(1, Math.floor(window.innerHeight * dpr));
+  canvas.width = W;
+  canvas.height = H;
+
+  const gl = canvas.getContext('webgl2', {
+    antialias: true,
+    preserveDrawingBuffer: true,
+    alpha: false,
+    depth: true,
+    stencil: false,
+    powerPreference: 'high-performance'
+  });
+
+  if (!gl) {
+    window.__shaderStatus = 'WebGL2 context unavailable';
+    return;
+  }
+
+  // ============================================================
+  // 1. DETERMINISTIC CAMERA SPLINE (0.0s .. 13.0s)
+  // ============================================================
+  const DURATION = 13.0;
+  const CAM_KEYS = [
+    { t: 0.00,  pos: [58.5, 27.6, 104.5], tgt: [62.0, 20.4, 52.0] },
+    { t: 1.40,  pos: [60.2, 22.8,  94.8], tgt: [60.5, 21.1, 82.0] },
+    { t: 1.90,  pos: [60.4, 22.2,  92.2], tgt: [60.5, 20.9, 74.0] },
+    { t: 2.38,  pos: [60.3, 21.9,  87.6], tgt: [60.0, 20.2, 56.0] },
+    { t: 3.30,  pos: [59.5, 19.2,  78.0], tgt: [60.5, 20.2, 48.0] },
+    { t: 4.65,  pos: [54.2, 19.0,  67.2], tgt: [65.5, 21.2, 46.0] },
+    { t: 5.60,  pos: [52.2, 21.2,  64.5], tgt: [68.5, 22.8, 43.0] },
+    { t: 7.40,  pos: [54.6, 23.8,  72.0], tgt: [69.0, 21.8, 46.0] },
+    { t: 9.20,  pos: [62.5, 24.6,  80.5], tgt: [66.5, 21.4, 46.0] },
+    { t: 10.65, pos: [73.2, 25.8,  79.5], tgt: [60.5, 21.5, 47.0] },
+    { t: 12.00, pos: [66.8, 27.4,  87.5], tgt: [62.5, 21.4, 49.0] },
+    { t: 13.00, pos: [59.4, 27.8,  93.5], tgt: [62.5, 21.2, 50.0] }
+  ];
+
+  function catmullRom(p0, p1, p2, p3, s) {
+    const s2 = s * s;
+    const s3 = s2 * s;
+    return 0.5 * (
+      (2.0 * p1) +
+      (-p0 + p2) * s +
+      (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * s2 +
+      (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * s3
+    );
+  }
+
+  function evalCamSpline(t) {
+    const tc = Math.max(0.0, Math.min(DURATION, t));
+    let i = 0;
+    while (i < CAM_KEYS.length - 2 && tc > CAM_KEYS[i + 1].t) i++;
+    const k0 = CAM_KEYS[Math.max(0, i - 1)];
+    const k1 = CAM_KEYS[i];
+    const k2 = CAM_KEYS[Math.min(CAM_KEYS.length - 1, i + 1)];
+    const k3 = CAM_KEYS[Math.min(CAM_KEYS.length - 1, i + 2)];
+    const span = Math.max(1e-5, k2.t - k1.t);
+    const s = Math.max(0.0, Math.min(1.0, (tc - k1.t) / span));
+
+    const pos = [
+      catmullRom(k0.pos[0], k1.pos[0], k2.pos[0], k3.pos[0], s),
+      catmullRom(k0.pos[1], k1.pos[1], k2.pos[1], k3.pos[1], s),
+      catmullRom(k0.pos[2], k1.pos[2], k2.pos[2], k3.pos[2], s)
+    ];
+    const tgt = [
+      catmullRom(k0.tgt[0], k1.tgt[0], k2.tgt[0], k3.tgt[0], s),
+      catmullRom(k0.tgt[1], k1.tgt[1], k2.tgt[1], k3.tgt[1], s),
+      catmullRom(k0.tgt[2], k1.tgt[2], k2.tgt[2], k3.tgt[2], s)
+    ];
+
+    // Subtle organic flight sway + crisp micro-impulse at t=1.90s shatter
+    const sway = Math.sin(tc * 1.15) * 0.12;
+    pos[1] += sway;
+
+    const dtBurst = tc - 1.90;
+    let roll = -0.025 * Math.sin(tc * 0.62);
+    if (dtBurst > 0.0 && dtBurst < 0.45) {
+      const shake = Math.exp(-dtBurst * 11.5);
+      pos[0] += Math.sin(dtBurst * 68.0) * 0.14 * shake;
+      pos[1] += Math.cos(dtBurst * 54.0) * 0.12 * shake;
+      roll += Math.sin(dtBurst * 42.0) * 0.022 * shake;
+    }
+
+    return { pos, tgt, roll };
+  }
+
+  function norm3(v) {
+    const l = Math.hypot(v[0], v[1], v[2]) || 1.0;
+    return [v[0] / l, v[1] / l, v[2] / l];
+  }
+  function cross3(a, b) {
+    return [
+      a[1] * b[2] - a[2] * b[1],
+      a[2] * b[0] - a[0] * b[2],
+      a[0] * b[1] - a[1] * b[0]
+    ];
+  }
+
+  // ============================================================
+  // 2. PROCEDURAL MINECRAFT VOXEL WORLD (128 x 64 x 128)
+  // ============================================================
+  const SX = 128, SY = 64, SZ = 128;
+  const WATER_Y = 14;
+  const world = new Uint8Array(SX * SY * SZ);
+
+  const B_AIR         = 0;
+  const B_GRASS       = 1;
+  const B_DIRT        = 2;
+  const B_STONE       = 3;
+  const B_COBBLE      = 4;
+  const B_MOSSY       = 5;
+  const B_SAND        = 6;
+  const B_OAK_LOG     = 7;
+  const B_LEAVES      = 8;
+  const B_PLANKS      = 9;
+  const B_SPRUCE      = 10;
+  const B_WINDOW      = 11;
+  const B_WATER       = 12;
+  const B_LAVA        = 13;
+  const B_BASALT      = 14;
+  const B_SNOW_GRASS  = 15;
+  const B_DIAMOND_ORE = 16;
+  const B_GOLD_ORE    = 17;
+  const B_GLOWSTONE   = 18;
+  const B_TORCH       = 19;
+  const B_FENCE       = 20;
+  const B_SLAB        = 21;
+  const B_LANTERN     = 22;
+  const B_PINE_LEAVES = 23;
+
+  function idx(x, y, z) {
+    return x + (z * SX) + (y * SX * SZ);
+  }
+  function setBlock(x, y, z, id) {
+    const ix = Math.floor(x), iy = Math.floor(y), iz = Math.floor(z);
+    if (ix < 0 || ix >= SX || iy < 0 || iy >= SY || iz < 0 || iz >= SZ) return;
+    world[idx(ix, iy, iz)] = id;
+  }
+  function getBlock(x, y, z) {
+    const ix = Math.floor(x), iy = Math.floor(y), iz = Math.floor(z);
+    if (ix < 0 || ix >= SX || iy < 0 || iy >= SY || iz < 0 || iz >= SZ) return B_AIR;
+    return world[idx(ix, iy, iz)];
+  }
+
+  function hash2(x, z) {
+    const n = Math.sin(x * 127.1 + z * 311.7) * 43758.5453123;
+    return n - Math.floor(n);
+  }
+  function vnoise(x, z) {
+    const ix = Math.floor(x), iz = Math.floor(z);
+    const fx = x - ix, fz = z - iz;
+    const ux = fx * fx * (3.0 - 2.0 * fx);
+    const uz = fz * fz * (3.0 - 2.0 * fz);
+    const a = hash2(ix, iz);
+    const b = hash2(ix + 1, iz);
+    const c = hash2(ix, iz + 1);
+    const d = hash2(ix + 1, iz + 1);
+    return a + (b - a) * ux + (c - a) * uz + (a - b - c + d) * ux * uz;
+  }
+  function fbm(x, z) {
+    let v = 0.0, amp = 0.5, freq = 1.0;
+    for (let k = 0; k < 4; k++) {
+      v += amp * vnoise(x * freq, z * freq);
+      freq *= 2.03;
+      amp *= 0.5;
+    }
+    return v;
+  }
+  function smoothstep(e0, e1, x) {
+    const t = Math.max(0.0, Math.min(1.0, (x - e0) / (e1 - e0)));
+    return t * t * (3.0 - 2.0 * t);
+  }
+
+  function buildWorld() {
+    // Pass 1: Valley terrain, cliffs, river, central lake, snow peaks & basalt mountain
+    for (let z = 0; z < SZ; z++) {
+      for (let x = 0; x < SX; x++) {
+        // Winding river centerline
+        const riverCx = 60.5 + 5.5 * Math.sin(z * 0.065) - 2.0 * Math.cos(z * 0.032);
+        const dxR = Math.abs(x - riverCx);
+        const riverHalfW = z > 76 ? 7.8 : (z < 38 ? 5.2 : 9.0);
+
+        // Central lake ellipse centered around (60, 58)
+        const lx = (x - 60.0) / 17.5;
+        const lz = (z - 58.0) / 16.5;
+        const lakeDist = Math.hypot(lx, lz);
+        const lakeFactor = 1.0 - smoothstep(0.68, 1.18, lakeDist);
+        const riverFactor = 1.0 - smoothstep(riverHalfW * 0.55, riverHalfW * 1.28, dxR);
+        const waterMask = Math.max(lakeFactor, riverFactor * smoothstep(10.0, 24.0, z));
+
+        // Base gentle undulating valley meadows
+        const nLow = fbm(x * 0.042 + 1.3, z * 0.042 + 4.7);
+        const nDetail = fbm(x * 0.11 + 9.2, z * 0.11 - 2.4);
+        let h = 16.2 + nLow * 5.2 + nDetail * 1.4;
+
+        // Left towering cliff / waterfall mountain (x < 45, z = 24..82)
+        const leftCliffMask = (1.0 - smoothstep(37.5, 46.5, x)) * smoothstep(14.0, 32.0, z) * (1.0 - smoothstep(76.0, 96.0, z));
+        h += leftCliffMask * (18.5 + nLow * 10.5);
+
+        // Extra high waterfall plateau right behind x=40..42, z=51..59
+        const wfPlat = (1.0 - smoothstep(39.0, 43.2, x)) * (1.0 - smoothstep(5.5, 11.5, Math.abs(z - 55.0)));
+        h = Math.max(h, 16.0 + wfPlat * 19.5);
+
+        // Back-right volcanic basalt peak for molten lava cascade (x=76..115, z=18..48)
+        const volDist = Math.hypot((x - 91.0) / 18.0, (z - 33.0) / 16.0);
+        const volMask = 1.0 - smoothstep(0.25, 1.22, volDist);
+        h += volMask * (26.0 + nLow * 11.0);
+
+        // Far northern snow-capped twin mountain peaks framing a V-shaped sunset notch at x=58
+        const northMask = 1.0 - smoothstep(16.0, 34.0, z);
+        const leftPeak = Math.exp(-Math.pow((x - 30.0) / 19.0, 2.0));
+        const rightPeak = Math.exp(-Math.pow((x - 92.0) / 20.0, 2.0));
+        const notchDip = 1.0 - 0.62 * Math.exp(-Math.pow((x - 58.0) / 10.5, 2.0));
+        h += northMask * (10.0 + 25.0 * (leftPeak + rightPeak) * notchDip + nLow * 9.0);
+
+        // Wooded hills behind cabin (east side x > 89)
+        const eastHills = smoothstep(87.0, 108.0, x) * smoothstep(38.0, 56.0, z);
+        h += eastHills * (11.0 + nLow * 8.0);
+
+        // South-west & south-east flanking cliffs framing opening shot
+        const swFlank = (1.0 - smoothstep(38.0, 52.0, x)) * smoothstep(76.0, 96.0, z);
+        const seFlank = smoothstep(72.0, 88.0, x) * smoothstep(76.0, 96.0, z);
+        h += (swFlank + seFlank) * (10.0 + nLow * 7.5);
+
+        // Carve river & central lake cleanly
+        const bedDepth = 10.2 + nDetail * 2.4;
+        h = h * (1.0 - waterMask) + bedDepth * waterMask;
+
+        // Flatten lakeside cabin peninsula smoothly at (x=74..87, z=53..65) -> y = 16
+        const penX = smoothstep(72.0, 75.5, x) * (1.0 - smoothstep(86.5, 91.0, x));
+        const penZ = smoothstep(51.0, 54.5, z) * (1.0 - smoothstep(64.5, 68.5, z));
+        const penMask = penX * penZ;
+        if (penMask > 0.01) {
+          h = h * (1.0 - penMask) + 16.0 * penMask;
+        }
+
+        // Flatten waterfall cove landing rock at (45..47, z=58..61)
+        const coveDist = Math.hypot(x - 46.2, z - 59.0);
+        if (coveDist < 3.0) {
+          const cm = 1.0 - smoothstep(1.5, 3.0, coveDist);
+          h = h * (1.0 - cm) + 16.0 * cm;
+        }
+
+        const topY = Math.max(4, Math.min(SY - 6, Math.round(h)));
+        const isVolcanic = volMask > 0.24 && x > 73 && z < 47;
+
+        for (let y = 0; y <= topY; y++) {
+          let blk = B_STONE;
+          if (isVolcanic && y > topY - 8) {
+            blk = (hash2(x * 3.1 + y, z * 2.7) > 0.28) ? B_BASALT : B_STONE;
+          } else if (y === topY) {
+            if (topY <= WATER_Y + 1 && waterMask > 0.12) {
+              blk = B_SAND;
+            } else if (topY >= 39) {
+              blk = B_SNOW_GRASS;
+            } else if (leftCliffMask > 0.55 && nDetail > 0.62 && topY < 32) {
+              blk = B_MOSSY;
+            } else {
+              blk = B_GRASS;
+            }
+          } else if (y >= topY - 2) {
+            if (topY <= WATER_Y + 1 && waterMask > 0.15) {
+              blk = B_SAND;
+            } else if (topY >= 39) {
+              blk = B_STONE;
+            } else {
+              blk = B_DIRT;
+            }
+          } else {
+            // Expose mossy cobble & ore veins in cliff walls
+            const rh = hash2(x * 1.7 + y * 5.3, z * 2.9 - y * 3.1);
+            if (y < 28 && rh > 0.965) blk = B_GOLD_ORE;
+            else if (y < 24 && rh < 0.025) blk = B_DIAMOND_ORE;
+            else if (y > WATER_Y && y < 32 && rh > 0.84) blk = B_MOSSY;
+            else blk = B_STONE;
+          }
+          setBlock(x, y, z, blk);
+        }
+
+        // Fill river & lake water up to WATER_Y
+        if (topY < WATER_Y) {
+          for (let y = topY + 1; y <= WATER_Y; y++) {
+            setBlock(x, y, z, B_WATER);
+          }
+        }
+      }
+    }
+
+    // Pass 2: Cascading Cliffside Waterfall (Left cliff x=35..44, z=54..56)
+    // Carve top river pool feeding the waterfall
+    for (let x = 33; x <= 42; x++) {
+      for (let z = 53; z <= 57; z++) {
+        for (let y = 33; y <= 43; y++) setBlock(x, y, z, B_AIR);
+        setBlock(x, 32, z, B_MOSSY);
+        if (z >= 54 && z <= 56) {
+          setBlock(x, 33, z, B_WATER);
+        } else {
+          setBlock(x, 33, z, B_MOSSY);
+        }
+      }
+    }
+    // Back mossy rock wall behind waterfall
+    for (let y = 14; y <= 34; y++) {
+      for (let z = 52; z <= 58; z++) {
+        if (z <= 53 || z >= 57) {
+          setBlock(42, y, z, ((y + z) % 3 === 0) ? B_MOSSY : B_STONE);
+          if (y <= 25) setBlock(43, y, z, B_MOSSY);
+        }
+      }
+    }
+    // Upper drop x=42 (y=24..33) -> splash ledge -> lower drop x=44 (y=14..24)
+    for (let z = 54; z <= 56; z++) {
+      for (let y = 24; y <= 33; y++) {
+        setBlock(42, y, z, B_WATER);
+        setBlock(43, y, z, B_AIR);
+      }
+      setBlock(42, 23, z, B_MOSSY);
+      setBlock(43, 23, z, B_MOSSY);
+      setBlock(43, 24, z, B_WATER);
+      for (let y = 14; y <= 24; y++) {
+        setBlock(44, y, z, B_WATER);
+        setBlock(45, y, z, y === 14 ? B_WATER : B_AIR);
+      }
+    }
+    // Lush hanging vines / leaf accents around waterfall top
+    for (let z = 52; z <= 58; z++) {
+      if (z === 52 || z === 53 || z === 57 || z === 58) {
+        setBlock(42, 34, z, B_LEAVES);
+        setBlock(43, 33, z, B_LEAVES);
+        if (z === 53 || z === 57) {
+          setBlock(43, 32, z, B_LEAVES);
+          setBlock(43, 31, z, B_LEAVES);
+        }
+      }
+    }
+
+    // Pass 3: Dramatic Open-Face Molten Lava Cascade on Right-Rear Basalt Cliff!
+    // Carve an open amphitheater facing the lake (South-Southwest) so the glowing lava fall is 100% visible!
+    for (let x = 72; x <= 84; x++) {
+      for (let z = 39; z <= 51; z++) {
+        // Sloping open terrace down to the lake so nothing blocks line-of-sight to the lava cliff
+        const clearFloor = (z >= 46) ? 15 : (z >= 43 ? 16 : 18);
+        for (let y = clearFloor; y <= 46; y++) {
+          if (x < 81 || z >= 42) setBlock(x, y, z, B_AIR);
+        }
+        if (z >= 46 && x <= 77) {
+          for (let y = 12; y <= 14; y++) setBlock(x, y, z, B_WATER);
+        }
+      }
+    }
+    // Sculpt dark basalt cliff backdrop directly behind the cascade (x=76..84, z=37..42)
+    for (let x = 75; x <= 84; x++) {
+      for (let z = 36; z <= 40; z++) {
+        const cliffH = 34 + Math.round(hash2(x * 2.1, z * 3.3) * 4.0) - Math.abs(x - 79);
+        for (let y = 14; y <= cliffH; y++) {
+          setBlock(x, y, z, ((x + y + z) % 5 === 0) ? B_STONE : B_BASALT);
+        }
+      }
+    }
+    // Upper molten lava vent & dramatic 3-block-wide upper plunge (x=77..79, y=24..34, z=40..41)
+    for (let x = 77; x <= 79; x++) {
+      for (let y = 34; y <= 38; y++) setBlock(x, y, 39, B_AIR);
+      setBlock(x, 33, 39, B_LAVA);
+      setBlock(x, 33, 40, B_LAVA);
+      for (let y = 24; y <= 33; y++) {
+        setBlock(x, y, 41, B_LAVA);
+        setBlock(x, y, 42, B_AIR);
+        setBlock(x, y, 43, B_AIR);
+      }
+    }
+    // Flanking dark basalt crags framing the upper lava fall
+    for (let y = 22; y <= 35; y++) {
+      setBlock(76, y, 40, B_BASALT);
+      setBlock(80, y, 40, B_BASALT);
+      if (y < 31) { setBlock(76, y, 41, B_BASALT); setBlock(80, y, 41, B_BASALT); }
+    }
+    // Mid basalt splash terrace & wider lower plunge (x=76..79, y=16..24, z=42..43)
+    for (let x = 75; x <= 80; x++) {
+      setBlock(x, 23, 41, B_BASALT);
+      setBlock(x, 23, 42, B_BASALT);
+    }
+    for (let x = 76; x <= 79; x++) {
+      setBlock(x, 24, 42, B_LAVA);
+      for (let y = 16; y <= 24; y++) {
+        setBlock(x, y, 43, B_LAVA);
+        setBlock(x, y, 44, B_AIR);
+        setBlock(x, y, 45, B_AIR);
+      }
+    }
+    // Glowing molten lava pool right at the lake edge (x=75..80, y=16, z=43..46)
+    for (let x = 74; x <= 81; x++) {
+      for (let z = 43; z <= 47; z++) {
+        for (let y = 16; y <= 22; y++) {
+          if (!(z === 43 && x >= 76 && x <= 79)) setBlock(x, y, z, B_AIR);
+        }
+        for (let y = 12; y <= 15; y++) setBlock(x, y, z, B_BASALT);
+        const rim = (x === 74 || x === 81 || z === 47);
+        if (rim) {
+          setBlock(x, 16, z, B_BASALT);
+        } else {
+          setBlock(x, 16, z, B_LAVA);
+        }
+      }
+    }
+    // Re-ensure lower lava curtain connects cleanly into the molten basin
+    for (let x = 76; x <= 79; x++) {
+      for (let y = 16; y <= 24; y++) setBlock(x, y, 43, B_LAVA);
+    }
+
+    // Pass 4: Cozy Lakeside Wooden Voxel Cabin (x=76..85, z=55..63, floor y=17)
+    const cx0 = 76, cx1 = 85, cz0 = 55, cz1 = 63, fy = 17;
+    // Clear interior & immediate air around cabin
+    for (let x = cx0 - 2; x <= cx1 + 2; x++) {
+      for (let z = cz0 - 2; z <= cz1 + 2; z++) {
+        for (let y = fy; y <= fy + 13; y++) setBlock(x, y, z, B_AIR);
+      }
+    }
+    // Cobble foundation & plank floor
+    for (let x = cx0; x <= cx1; x++) {
+      for (let z = cz0; z <= cz1; z++) {
+        for (let y = 12; y < fy; y++) setBlock(x, y, z, B_COBBLE);
+        setBlock(x, fy, z, B_PLANKS);
+      }
+    }
+    // Walls (y = 18..21)
+    for (let y = fy + 1; y <= fy + 4; y++) {
+      for (let x = cx0; x <= cx1; x++) {
+        for (let z = cz0; z <= cz1; z++) {
+          const onX = (x === cx0 || x === cx1);
+          const onZ = (z === cz0 || z === cz1);
+          if (!onX && !onZ) continue;
+          if (onX && onZ) {
+            setBlock(x, y, z, B_OAK_LOG);
+          } else {
+            setBlock(x, y, z, B_PLANKS);
+          }
+        }
+      }
+    }
+    // Glowing warm cabin windows (West facing lake, South facing camera, North facing lava)
+    for (let y = fy + 2; y <= fy + 3; y++) {
+      // West wall (facing lake)
+      setBlock(cx0, y, 57, B_WINDOW);
+      setBlock(cx0, y, 58, B_WINDOW);
+      setBlock(cx0, y, 60, B_WINDOW);
+      setBlock(cx0, y, 61, B_WINDOW);
+      // South wall (facing camera)
+      setBlock(78, y, cz1, B_WINDOW);
+      setBlock(79, y, cz1, B_WINDOW);
+      setBlock(82, y, cz1, B_WINDOW);
+      setBlock(83, y, cz1, B_WINDOW);
+      // North wall
+      setBlock(79, y, cz0, B_WINDOW);
+      setBlock(80, y, cz0, B_WINDOW);
+    }
+    // Pitched Spruce Roof with 1-block overhang (ridge running East-West along z=59)
+    for (let step = 0; step <= 4; step++) {
+      const ry = fy + 5 + step;
+      const zMin = cz0 - 1 + step;
+      const zMax = cz1 + 1 - step;
+      for (let x = cx0 - 1; x <= cx1 + 1; x++) {
+        setBlock(x, ry, zMin, B_SPRUCE);
+        setBlock(x, ry, zMax, B_SPRUCE);
+        if (step === 4) {
+          for (let z = zMin; z <= zMax; z++) setBlock(x, ry, z, B_SPRUCE);
+        }
+      }
+      // Fill gable triangles on x=cx0 and x=cx1
+      for (let z = zMin + 1; z <= zMax - 1; z++) {
+        setBlock(cx0, ry, z, B_PLANKS);
+        setBlock(cx1, ry, z, B_PLANKS);
+      }
+    }
+    // Cute attic window on West gable
+    setBlock(cx0, fy + 6, 59, B_WINDOW);
+
+    // Cobblestone Chimney at (83..84, z=56..57) rising to y=28
+    for (let y = fy; y <= fy + 11; y++) {
+      setBlock(83, y, 56, B_COBBLE);
+      setBlock(84, y, 56, B_COBBLE);
+      setBlock(83, y, 57, B_COBBLE);
+      setBlock(84, y, 57, B_COBBLE);
+    }
+    setBlock(83, fy + 11, 56, B_AIR); // hollow chimney flue top
+
+    // Cabin West Porch & Lakeside Wooden Dock extending into the lake (x=69..75, z=57..61)
+    for (let x = 74; x <= 75; x++) {
+      for (let z = 55; z <= 63; z++) {
+        for (let y = 13; y <= 15; y++) setBlock(x, y, z, B_OAK_LOG);
+        setBlock(x, 16, z, B_PLANKS);
+      }
+    }
+    // Porch roof awning & hanging lanterns
+    for (let z = 55; z <= 63; z++) {
+      setBlock(75, 21, z, B_SPRUCE);
+      setBlock(74, 21, z, B_SLAB);
+    }
+    setBlock(74, 17, 55, B_FENCE); setBlock(74, 18, 55, B_FENCE); setBlock(74, 19, 55, B_FENCE); setBlock(74, 20, 55, B_FENCE);
+    setBlock(74, 17, 63, B_FENCE); setBlock(74, 18, 63, B_FENCE); setBlock(74, 19, 63, B_FENCE); setBlock(74, 20, 63, B_FENCE);
+    setBlock(75, 20, 56, B_LANTERN);
+    setBlock(75, 20, 62, B_LANTERN);
+
+    // Wooden half-slab dock over water (x=68..73, z=58..61)
+    for (let x = 68; x <= 73; x++) {
+      for (let z = 58; z <= 61; z++) {
+        setBlock(x, 15, z, B_SLAB);
+        // Support pillars into lakebed at corners
+        if ((x === 68 || x === 71) && (z === 58 || z === 61)) {
+          for (let y = 10; y <= 14; y++) setBlock(x, y, z, B_OAK_LOG);
+        }
+      }
+    }
+    // Dock corner fence posts topped with glowing Minecraft torches!
+    setBlock(68, 16, 58, B_FENCE); setBlock(68, 17, 58, B_TORCH);
+    setBlock(68, 16, 61, B_FENCE); setBlock(68, 17, 61, B_TORCH);
+
+    // Pass 5: Scenic Solid Northern Wooden Arch Bridge (z=44, x=53..65)
+    for (let x = 53; x <= 65; x++) {
+      const dist = Math.abs(x - 59);
+      const archY = dist <= 1 ? 17 : (dist <= 4 ? 16 : 15);
+      for (let z = 43; z <= 45; z++) {
+        setBlock(x, archY, z, B_SPRUCE);
+        if (dist === 2) setBlock(x, archY + 1, z, B_SLAB); // smooth step transition!
+        for (let y = archY + 1; y <= archY + 5; y++) {
+          if (!(dist === 2 && y === archY + 1)) setBlock(x, y, z, B_AIR);
+        }
+      }
+      if (x === 54 || x === 64) {
+        for (let y = 12; y <= archY; y++) {
+          setBlock(x, y, 43, B_COBBLE);
+          setBlock(x, y, 45, B_COBBLE);
+        }
+      }
+      if (x === 56 || x === 62) {
+        setBlock(x, archY + 1, 45, B_FENCE);
+        setBlock(x, archY + 2, 45, B_TORCH);
+      }
+    }
+
+    // Pass 6: Foreground Scenic Stone/Mossy Overlook Arch at z=88 + 4 Breakable Hero Blocks!
+    // River flows cleanly underneath (y=14..18); bridge deck at y=19!
+    for (let x = 52; x <= 68; x++) {
+      const distC = Math.abs(x - 60);
+      const deckY = 19;
+      if (distC <= 6) {
+        for (let z = 87; z <= 89; z++) {
+          for (let y = 15; y < deckY; y++) {
+            if (distC < 5) setBlock(x, y, z, B_AIR);
+          }
+          setBlock(x, deckY, z, (x + z) % 3 === 0 ? B_MOSSY : B_COBBLE);
+          for (let y = deckY + 1; y <= deckY + 7; y++) setBlock(x, y, z, B_AIR);
+        }
+      }
+      if (distC === 5 || distC === 6) {
+        for (let y = 12; y <= deckY; y++) {
+          for (let z = 87; z <= 89; z++) {
+            setBlock(x, y, z, (y + z) % 2 === 0 ? B_MOSSY : B_COBBLE);
+          }
+        }
+      }
+    }
+    // Bridge side rail posts & warm torches
+    setBlock(56, 20, 88, B_FENCE); setBlock(56, 21, 88, B_TORCH);
+    setBlock(64, 20, 88, B_FENCE); setBlock(64, 21, 88, B_TORCH);
+
+    // THE 4 ICONIC BREAKABLE HERO BLOCKS (Shatter at exact t = 1.90s!)
+    setBlock(59, 20, 88, B_GOLD_ORE);
+    setBlock(60, 20, 88, B_GLOWSTONE);
+    setBlock(61, 20, 88, B_MOSSY);
+    setBlock(60, 21, 88, B_DIAMOND_ORE);
+
+    // Pass 7: Scenic Valley Campfire & Riverbank Torches
+    // Waterfall cove torch
+    setBlock(46, 16, 59, B_COBBLE);
+    setBlock(46, 17, 59, B_TORCH);
+    // West riverbank torch
+    for (let y = 15; y <= 18; y++) setBlock(48, y, 70, B_COBBLE);
+    setBlock(48, 19, 70, B_FENCE);
+    setBlock(48, 20, 70, B_TORCH);
+    // East riverbank path torch
+    for (let y = 14; y <= 17; y++) setBlock(73, y, 72, B_COBBLE);
+    setBlock(73, 18, 72, B_TORCH);
+
+    // Pass 8: Lush Minecraft Oak & Evergreen Pine Trees
+    function placeOakTree(tx, tz, height) {
+      // Find grass surface
+      let gy = -1;
+      for (let y = SY - 10; y >= WATER_Y + 2; y--) {
+        const b = getBlock(tx, y, tz);
+        if (b === B_GRASS || b === B_DIRT) { gy = y; break; }
+        if (b !== B_AIR) return;
+      }
+      if (gy < WATER_Y + 2 || gy > 36) return;
+      // Avoid cabin, waterfall, lava amphitheater, bridge, and camera path corridor
+      if (tx >= 72 && tx <= 89 && tz >= 51 && tz <= 67) return;
+      if (tx >= 39 && tx <= 48 && tz >= 51 && tz <= 61) return;
+      if (tx >= 70 && tx <= 87 && tz >= 34 && tz <= 50) return;
+      if (tx >= 53 && tx <= 67 && tz >= 83 && tz <= 93) return;
+      if (tx >= 54 && tx <= 66 && tz >= 94 && tz <= 108) return;
+
+      for (let y = 1; y <= height; y++) {
+        setBlock(tx, gy + y, tz, B_OAK_LOG);
+      }
+      const top = gy + height;
+      for (let dy = -2; dy <= 1; dy++) {
+        const r = dy <= -1 ? 2 : 1;
+        for (let dx = -r; dx <= r; dx++) {
+          for (let dz = -r; dz <= r; dz++) {
+            if (Math.abs(dx) === r && Math.abs(dz) === r && (dy === 1 || hash2(tx + dx * 3, tz + dz * 5 + dy) > 0.45)) {
+              continue;
+            }
+            if (dx === 0 && dz === 0 && dy < 0) continue;
+            if (getBlock(tx + dx, top + dy, tz + dz) === B_AIR) {
+              setBlock(tx + dx, top + dy, tz + dz, B_LEAVES);
+            }
+          }
+        }
+      }
+    }
+
+    function placePineTree(tx, tz, height) {
+      let gy = -1;
+      for (let y = SY - 12; y >= 22; y--) {
+        const b = getBlock(tx, y, tz);
+        if (b === B_GRASS || b === B_SNOW_GRASS || b === B_STONE) { gy = y; break; }
+        if (b !== B_AIR) return;
+      }
+      if (gy < 22 || gy > 42) return;
+      if (tx >= 74 && tx <= 87 && tz >= 33 && tz <= 45) return;
+
+      for (let y = 1; y <= height; y++) setBlock(tx, gy + y, tz, B_OAK_LOG);
+      const top = gy + height;
+      for (let dy = -3; dy <= 2; dy++) {
+        const r = dy <= -2 ? 2 : (dy <= 0 ? 1 : 0);
+        for (let dx = -r; dx <= r; dx++) {
+          for (let dz = -r; dz <= r; dz++) {
+            if (Math.abs(dx) + Math.abs(dz) > r + 1) continue;
+            if (dx === 0 && dz === 0 && dy < 1) continue;
+            if (getBlock(tx + dx, top + dy, tz + dz) === B_AIR) {
+              setBlock(tx + dx, top + dy, tz + dz, B_PINE_LEAVES);
+            }
+          }
+        }
+      }
+      setBlock(tx, top + 2, tz, B_PINE_LEAVES);
+    }
+
+    // Curated hero oak trees around valley, waterfall cliffs, cabin & riverbanks
+    const heroOaks = [
+      [47, 65, 5], [44, 73, 5], [49, 77, 4], [46, 84, 5],
+      [75, 76, 5], [79, 70, 5], [84, 69, 6], [89, 60, 5],
+      [88, 52, 5], [71, 47, 4], [50, 44, 5], [44, 46, 5],
+      [36, 48, 5], [35, 62, 6], [39, 67, 5], [32, 56, 5],
+      [51, 93, 5], [71, 86, 5], [75, 92, 5], [45, 91, 5],
+      [93, 66, 6], [95, 56, 5], [82, 81, 5], [41, 80, 5],
+      [66, 36, 5], [51, 35, 5], [38, 37, 5], [72, 29, 5]
+    ];
+    for (let i = 0; i < heroOaks.length; i++) {
+      placeOakTree(heroOaks[i][0], heroOaks[i][1], heroOaks[i][2]);
+    }
+
+    // Additional seeded forest trees across hills & ridges
+    for (let i = 0; i < 65; i++) {
+      const tx = Math.floor(14 + hash2(i * 1.37, 2.91) * 100);
+      const tz = Math.floor(14 + hash2(i * 4.13, 8.27) * 96);
+      const h = 4 + (i % 3);
+      if (tz < 34 || tx < 36 || tx > 92) {
+        placePineTree(tx, tz, h + 2);
+      } else {
+        placeOakTree(tx, tz, h);
+      }
+    }
+
+    // Pass 9: GUARANTEED ZERO-CLIPPING CAMERA SAFETY CORRIDOR
+    // Clear any solid voxel (except the 4 breakable blocks which shatter before camera reaches them!)
+    // within radius 2.9 blocks of the entire 13.0s camera path.
+    const isBreakable = (x, y, z) => (
+      z === 88 && (
+        (x === 59 && y === 20) ||
+        (x === 60 && y === 20) ||
+        (x === 61 && y === 20) ||
+        (x === 60 && y === 21)
+      )
+    );
+    for (let s = 0; s <= 260; s++) {
+      const tt = (s / 260) * DURATION;
+      const c = evalCamSpline(tt);
+      const cx = Math.floor(c.pos[0]), cy = Math.floor(c.pos[1]), cz = Math.floor(c.pos[2]);
+      for (let dy = -2; dy <= 2; dy++) {
+        for (let dz = -2; dz <= 2; dz++) {
+          for (let dx = -2; dx <= 2; dx++) {
+            if (dx * dx + dy * dy + dz * dz > 5.2) continue;
+            const bx = cx + dx, by = cy + dy, bz = cz + dz;
+            if (isBreakable(bx, by, bz)) continue;
+            if (bz >= 87 && bz <= 89 && by <= 19) continue; // preserve foreground stone bridge deck
+            const b = getBlock(bx, by, bz);
+            if (b !== B_AIR && b !== B_WATER) {
+              setBlock(bx, by, bz, B_AIR);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  buildWorld();
+
+  // Build 128x128 heightmap for noise-free volumetric sun god-rays
+  const heightMap = new Uint8Array(SX * SZ);
+  for (let z = 0; z < SZ; z++) {
+    for (let x = 0; x < SX; x++) {
+      let maxY = WATER_Y;
+      for (let y = SY - 1; y >= WATER_Y; y--) {
+        const b = world[idx(x, y, z)];
+        if (b !== B_AIR && b !== B_WATER && b !== B_TORCH && b !== B_FENCE && b !== B_LANTERN) {
+          maxY = y + 1;
+          break;
+        }
+      }
+      heightMap[x + z * SX] = Math.min(255, maxY * 4);
+    }
+  }
+
+  // Upload 3D Voxel Texture (R8UI)
+  const worldTex = gl.createTexture();
+  gl.activeTexture(gl.TEXTURE0);
+  gl.bindTexture(gl.TEXTURE_3D, worldTex);
+  gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+  gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+  gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+  gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_R, gl.CLAMP_TO_EDGE);
+  gl.texImage3D(gl.TEXTURE_3D, 0, gl.R8UI, SX, SZ, SY, 0, gl.RED_INTEGER, gl.UNSIGNED_BYTE, world);
+  // Note: world array layout is x + z*SX + y*SX*SZ => 3D texture dims are (SX, SZ, SY) indexed as ivec3(x, z, y)!
+
+  // Upload 2D Heightmap Texture (R8, LINEAR)
+  const heightTex = gl.createTexture();
+  gl.activeTexture(gl.TEXTURE1);
+  gl.bindTexture(gl.TEXTURE_2D, heightTex);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, SX, SZ, 0, gl.RED, gl.UNSIGNED_BYTE, heightMap);
+
+  // ============================================================
+  // 3. SHADER COMPILER HELPER
+  // ============================================================
+  function compileShader(type, src) {
+    const sh = gl.createShader(type);
+    gl.shaderSource(sh, src);
+    gl.compileShader(sh);
+    if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
+      const log = gl.getShaderInfoLog(sh) || 'Unknown shader error';
+      gl.deleteShader(sh);
+      throw new Error((type === gl.VERTEX_SHADER ? 'VS: ' : 'FS: ') + log);
+    }
+    return sh;
+  }
+
+  function createProgram(vsSrc, fsSrc) {
+    const vs = compileShader(gl.VERTEX_SHADER, vsSrc);
+    const fs = compileShader(gl.FRAGMENT_SHADER, fsSrc);
+    const prog = gl.createProgram();
+    gl.attachShader(prog, vs);
+    gl.attachShader(prog, fs);
+    gl.linkProgram(prog);
+    gl.deleteShader(vs);
+    gl.deleteShader(fs);
+    if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+      const log = gl.getProgramInfoLog(prog) || 'Link error';
+      gl.deleteProgram(prog);
+      throw new Error('LINK: ' + log);
+    }
+    return prog;
+  }
+
+  // ============================================================
+  // 4. SHADER SOURCES
+  // ============================================================
+  const FULLSCREEN_VS = `#version 300 es
+  precision highp float;
+  out vec2 vUv;
+  void main() {
+    vec2 p = vec2(float((gl_VertexID & 1) << 2) - 1.0, float((gl_VertexID & 2) << 1) - 1.0);
+    vUv = p * 0.5 + 0.5;
+    gl_Position = vec4(p, 0.0, 1.0);
+  }`;
+
+  const WORLD_FS = `#version 300 es
+  precision highp float;
+  precision highp int;
+  precision highp usampler3D;
+
+  in vec2 vUv;
+  out vec4 fragColor;
+
+  uniform usampler3D uWorld;
+  uniform sampler2D uHeightMap;
+  uniform float uTime;
+  uniform vec2 uRes;
+  uniform vec3 uCamPos;
+  uniform vec3 uCamRight;
+  uniform vec3 uCamUp;
+  uniform vec3 uCamFwd;
+  uniform float uTanHalfFov;
+  uniform float uAspect;
+  uniform float uNear;
+  uniform float uFar;
+  uniform vec3 uSunDir;
+  uniform vec3 uMoonDir;
+  uniform float uSunset;     // 0=day, 0.5=sunset, 1=night
+  uniform float uNight;      // 0=day/sunset, 1=night
+  uniform float uEmissive;   // warm torch/window/lava boost
+  uniform float uGolden;     // peak sunset glow factor
+
+  const ivec3 WORLD_SIZE = ivec3(128, 64, 128);
+  const float WATER_SURF = 15.0;
+
+  // Block IDs
+  const uint B_AIR         = 0u;
+  const uint B_GRASS       = 1u;
+  const uint B_DIRT        = 2u;
+  const uint B_STONE       = 3u;
+  const uint B_COBBLE      = 4u;
+  const uint B_MOSSY       = 5u;
+  const uint B_SAND        = 6u;
+  const uint B_OAK_LOG     = 7u;
+  const uint B_LEAVES      = 8u;
+  const uint B_PLANKS      = 9u;
+  const uint B_SPRUCE      = 10u;
+  const uint B_WINDOW      = 11u;
+  const uint B_WATER       = 12u;
+  const uint B_LAVA        = 13u;
+  const uint B_BASALT      = 14u;
+  const uint B_SNOW_GRASS  = 15u;
+  const uint B_DIAMOND_ORE = 16u;
+  const uint B_GOLD_ORE    = 17u;
+  const uint B_GLOWSTONE   = 18u;
+  const uint B_TORCH       = 19u;
+  const uint B_FENCE       = 20u;
+  const uint B_SLAB        = 21u;
+  const uint B_LANTERN     = 22u;
+  const uint B_PINE_LEAVES = 23u;
+
+  // 14 Dynamic RTX Point Lights: xyz = world pos, w = type (0=torch/window, 1=lava, 2=burst)
+  const int NUM_LIGHTS = 14;
+  const vec4 LIGHTS[14] = vec4[14](
+    vec4(75.5, 19.8, 57.5, 0.0), // Cabin west window 1
+    vec4(75.5, 19.8, 61.0, 0.0), // Cabin west window 2
+    vec4(79.5, 19.8, 64.2, 0.0), // Cabin south window 1
+    vec4(82.8, 19.8, 64.2, 0.0), // Cabin south window 2
+    vec4(68.5, 17.9, 58.5, 0.0), // Dock torch 1
+    vec4(68.5, 17.9, 61.5, 0.0), // Dock torch 2
+    vec4(46.5, 17.9, 59.5, 0.0), // Waterfall cove torch
+    vec4(48.5, 20.9, 70.5, 0.0), // West riverbank torch
+    vec4(73.5, 18.9, 72.5, 0.0), // East riverbank torch
+    vec4(56.5, 18.9, 45.5, 0.0), // North bridge torch
+    vec4(78.5, 31.5, 42.0, 1.0), // Lava upper cascade
+    vec4(78.0, 23.0, 44.0, 1.0), // Lava mid plunge
+    vec4(77.5, 17.6, 45.5, 1.0), // Lava molten lake-edge pool
+    vec4(60.5, 21.0, 88.5, 2.0)  // Shatter burst dynamic glow
+  );
+
+  // Fast deterministic hashes
+  float hash12(vec2 p) {
+    vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.x + p3.y) * p3.z);
+  }
+  float hash13(vec3 p3) {
+    p3 = fract(p3 * 0.1031);
+    p3 += dot(p3, p3.zyx + 31.32);
+    return fract((p3.x + p3.y) * p3.z);
+  }
+  float vnoise2(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    vec2 u = f * f * (3.0 - 2.0 * f);
+    return mix(
+      mix(hash12(i), hash12(i + vec2(1.0, 0.0)), u.x),
+      mix(hash12(i + vec2(0.0, 1.0)), hash12(i + vec2(1.0, 1.0)), u.x),
+      u.y
+    );
+  }
+
+  bool isBreakableCell(ivec3 c) {
+    return c.z == 88 && (
+      (c.x == 59 && c.y == 20) ||
+      (c.x == 60 && c.y == 20) ||
+      (c.x == 61 && c.y == 20) ||
+      (c.x == 60 && c.y == 21)
+    );
+  }
+
+  uint getVoxel(ivec3 c) {
+    if (c.x < 0 || c.x >= WORLD_SIZE.x || c.y < 0 || c.y >= WORLD_SIZE.y || c.z < 0 || c.z >= WORLD_SIZE.z) {
+      return B_AIR;
+    }
+    if (uTime >= 1.90 && isBreakableCell(c)) {
+      return B_AIR;
+    }
+    // 3D texture stored as (X, Z, Y)
+    return texelFetch(uWorld, ivec3(c.x, c.z, c.y), 0).r;
+  }
+
+  bool isSolidForAO(ivec3 c) {
+    uint id = getVoxel(c);
+    return id != B_AIR && id != B_WATER && id != B_TORCH && id != B_FENCE && id != B_LANTERN && id != B_SLAB;
+  }
+
+  // Exact ray-AABB intersection for sub-voxel geometry (torch, fence, slab, lantern)
+  bool intersectBox(vec3 ro, vec3 invRd, vec3 bmin, vec3 bmax, out float tHit, out vec3 nHit) {
+    vec3 t0 = (bmin - ro) * invRd;
+    vec3 t1 = (bmax - ro) * invRd;
+    vec3 tmin = min(t0, t1);
+    vec3 tmax = max(t0, t1);
+    float tEnter = max(max(tmin.x, tmin.y), tmin.z);
+    float tExit  = min(min(tmax.x, tmax.y), tmax.z);
+    if (tExit < max(tEnter, 0.0001)) return false;
+    tHit = max(tEnter, 0.0001);
+    vec3 p = ro + (1.0 / invRd) * tHit;
+    vec3 c = (bmin + bmax) * 0.5;
+    vec3 halfS = (bmax - bmin) * 0.5;
+    vec3 d = (p - c) / max(halfS, vec3(1e-5));
+    vec3 ad = abs(d);
+    if (ad.x >= ad.y && ad.x >= ad.z) nHit = vec3(sign(d.x), 0.0, 0.0);
+    else if (ad.y >= ad.z) nHit = vec3(0.0, sign(d.y), 0.0);
+    else nHit = vec3(0.0, 0.0, sign(d.z));
+    return true;
+  }
+
+  // ============================================================
+  // PROCEDURAL 16x16 MINECRAFT PIXEL-ART TEXTURES + PBR DATA
+  // ============================================================
+  struct MatInfo {
+    vec3 albedo;
+    float roughness;
+    float emissive;
+    vec3 emColor;
+    float bump;
+  };
+
+  vec2 computeFaceUV(vec3 hitPos, vec3 normal) {
+    vec3 f = fract(hitPos);
+    if (abs(normal.y) > 0.5) return vec2(f.x, f.z);
+    if (abs(normal.x) > 0.5) return vec2(f.z, f.y);
+    return vec2(f.x, f.y);
+  }
+
+  MatInfo sampleBlockTexture(uint id, ivec3 cell, vec3 hitPos, vec3 normal, int subPart) {
+    MatInfo m;
+    m.albedo = vec3(0.6);
+    m.roughness = 0.82;
+    m.emissive = 0.0;
+    m.emColor = vec3(0.0);
+    m.bump = 0.0;
+
+    vec2 uv = computeFaceUV(hitPos, normal);
+    ivec2 px = clamp(ivec2(floor(uv * 16.0)), 0, 15);
+    vec2 fpx = vec2(px);
+    float h = hash12(fpx + vec2(float(id) * 7.3, 1.7));
+    float h2 = hash12(fpx * 1.3 + vec2(13.1, 29.7));
+    float cellVar = hash13(vec3(cell)) * 0.08 - 0.04;
+
+    if (id == B_GRASS) {
+      if (normal.y > 0.5) {
+        // Lush vibrant emerald Minecraft grass top
+        vec3 g1 = vec3(0.24, 0.62, 0.17);
+        vec3 g2 = vec3(0.36, 0.74, 0.22);
+        vec3 g3 = vec3(0.18, 0.50, 0.14);
+        vec3 col = mix(g1, g2, h);
+        if (h2 > 0.80) col = mix(col, g3, 0.65);
+        m.albedo = col * (1.0 + cellVar);
+        m.roughness = 0.88;
+        m.bump = h * 0.5;
+      } else if (normal.y < -0.5) {
+        vec3 d1 = vec3(0.38, 0.25, 0.15);
+        vec3 d2 = vec3(0.28, 0.18, 0.10);
+        m.albedo = mix(d1, d2, h);
+      } else {
+        // Grass side: rich 16x16 dirt + jagged green overhanging grass fringe!
+        int fringe = 12 + int(floor(hash12(vec2(fpx.x, 5.1)) * 2.9));
+        if (px.y >= fringe) {
+          vec3 g1 = vec3(0.23, 0.61, 0.16);
+          vec3 g2 = vec3(0.34, 0.72, 0.21);
+          m.albedo = mix(g1, g2, h) * (1.0 + cellVar);
+          m.bump = 0.6;
+        } else {
+          vec3 d1 = vec3(0.41, 0.27, 0.16);
+          vec3 d2 = vec3(0.30, 0.19, 0.11);
+          vec3 col = mix(d1, d2, h);
+          if (h2 > 0.87) col = vec3(0.47, 0.44, 0.41); // tiny pebble pixel
+          if (px.y == fringe - 1) col *= 0.74; // shadow under grass lip
+          m.albedo = col;
+          m.bump = h * 0.4;
+        }
+      }
+    } else if (id == B_DIRT) {
+      vec3 d1 = vec3(0.40, 0.26, 0.15);
+      vec3 d2 = vec3(0.29, 0.18, 0.10);
+      vec3 col = mix(d1, d2, h);
+      if (h2 > 0.88) col = vec3(0.48, 0.45, 0.42);
+      m.albedo = col;
+      m.bump = h * 0.4;
+    } else if (id == B_STONE || id == B_DIAMOND_ORE || id == B_GOLD_ORE) {
+      // Classic horizontal-layered 16x16 Minecraft stone
+      float streak = hash12(vec2(floor(fpx.x * 0.5), fpx.y));
+      float v = mix(0.40, 0.56, mix(h, streak, 0.55));
+      if (h2 > 0.86) v *= 0.84;
+      vec3 col = vec3(v, v * 1.01, v * 1.04) * (1.0 + cellVar * 0.7);
+      m.roughness = 0.78;
+      m.bump = v;
+
+      if (id == B_DIAMOND_ORE || id == B_GOLD_ORE) {
+        // Authentic 16x16 Minecraft ore crystal nuggets
+        vec2 c1 = fpx - vec2(4.0, 11.0);
+        vec2 c2 = fpx - vec2(11.0, 9.0);
+        vec2 c3 = fpx - vec2(6.0, 5.0);
+        vec2 c4 = fpx - vec2(12.0, 3.0);
+        bool nugget = (abs(c1.x) + abs(c1.y) <= 1.6) ||
+                      (abs(c2.x) + abs(c2.y) <= 1.6) ||
+                      (abs(c3.x) + abs(c3.y) <= 1.6) ||
+                      (abs(c4.x) + abs(c4.y) <= 1.2);
+        if (nugget) {
+          if (id == B_DIAMOND_ORE) {
+            col = mix(vec3(0.14, 0.84, 0.92), vec3(0.68, 0.99, 1.0), h);
+            m.roughness = 0.18;
+            m.emissive = 0.55 + 0.55 * uEmissive;
+            m.emColor = vec3(0.24, 0.92, 1.0);
+            m.bump = 0.95;
+          } else {
+            col = mix(vec3(0.92, 0.68, 0.12), vec3(1.0, 0.93, 0.45), h);
+            m.roughness = 0.22;
+            m.emissive = 0.22 + 0.25 * uEmissive;
+            m.emColor = vec3(1.0, 0.78, 0.20);
+            m.bump = 0.9;
+          }
+        }
+      }
+      m.albedo = col;
+    } else if (id == B_COBBLE || id == B_MOSSY) {
+      // Interlocking 16x16 cobblestone blocks with dark mortar seams
+      int row = px.y / 4;
+      int sx = (px.x + ((row & 1) * 3)) % 6;
+      int sy = px.y % 4;
+      bool mortar = (sx == 0 || sy == 0);
+      float stoneTone = hash12(vec2(float((px.x + ((row & 1) * 3)) / 6), float(row)));
+      float v = mortar ? 0.23 : mix(0.38, 0.58, stoneTone * 0.7 + h * 0.3);
+      vec3 col = vec3(v, v * 1.01, v * 1.03);
+      m.bump = mortar ? 0.1 : 0.75;
+      if (id == B_MOSSY) {
+        float mossN = hash12(floor(fpx * 0.5) + vec2(3.1, 7.4));
+        if ((mortar && mossN > 0.32) || mossN > 0.66) {
+          col = mix(vec3(0.16, 0.44, 0.13), vec3(0.28, 0.60, 0.18), h);
+          m.bump = 0.5;
+        }
+      }
+      m.albedo = col;
+      m.roughness = 0.80;
+    } else if (id == B_SAND) {
+      vec3 s1 = vec3(0.84, 0.77, 0.54);
+      vec3 s2 = vec3(0.74, 0.67, 0.45);
+      vec3 col = mix(s1, s2, h);
+      if (h2 > 0.85) col = vec3(0.90, 0.84, 0.64);
+      m.albedo = col;
+      m.roughness = 0.86;
+    } else if (id == B_OAK_LOG) {
+      if (abs(normal.y) > 0.5) {
+        // Concentric growth rings on log top/bottom
+        vec2 c = fpx - vec2(7.5);
+        float d = max(abs(c.x), abs(c.y));
+        if (d > 6.2) m.albedo = vec3(0.29, 0.21, 0.12);
+        else {
+          float ring = mod(floor(d), 2.0);
+          m.albedo = mix(vec3(0.68, 0.54, 0.33), vec3(0.54, 0.41, 0.23), ring * 0.7 + h * 0.3);
+        }
+      } else {
+        // Vertical ridged oak bark
+        float ridge = hash12(vec2(fpx.x, floor(fpx.y * 0.25)));
+        vec3 b1 = vec3(0.36, 0.25, 0.14);
+        vec3 b2 = vec3(0.22, 0.15, 0.08);
+        m.albedo = mix(b2, b1, ridge * 0.7 + h * 0.3);
+        m.bump = ridge * 0.7;
+      }
+      m.roughness = 0.88;
+    } else if (id == B_LEAVES || id == B_PINE_LEAVES) {
+      // Rich pixel leaf clusters with dark inner canopy gaps
+      float leafCluster = hash12(floor(fpx * 0.5) + vec2(float(cell.x), float(cell.z)));
+      bool gap = (h2 < 0.19);
+      if (id == B_LEAVES) {
+        vec3 lDark = vec3(0.09, 0.28, 0.07);
+        vec3 lMid  = vec3(0.18, 0.49, 0.12);
+        vec3 lLit  = vec3(0.31, 0.67, 0.17);
+        vec3 col = gap ? lDark : mix(lMid, lLit, leafCluster * 0.65 + h * 0.35);
+        m.albedo = col * (1.0 + cellVar * 1.4);
+      } else {
+        vec3 pDark = vec3(0.06, 0.19, 0.10);
+        vec3 pMid  = vec3(0.11, 0.33, 0.17);
+        vec3 pLit  = vec3(0.18, 0.45, 0.22);
+        m.albedo = (gap ? pDark : mix(pMid, pLit, h)) * (1.0 + cellVar);
+      }
+      m.roughness = 0.85;
+      m.bump = gap ? 0.1 : 0.8;
+    } else if (id == B_PLANKS || id == B_SPRUCE || id == B_FENCE || id == B_SLAB) {
+      // Classic 4-board horizontal wooden planks
+      int board = px.y / 4;
+      bool hSeam = (px.y % 4 == 0);
+      bool vSeam = ((px.x + board * 5) % 16 == 0);
+      float grain = hash12(vec2(floor(fpx.x * 0.5), fpx.y));
+      vec3 cA = (id == B_SPRUCE) ? vec3(0.31, 0.20, 0.11) : vec3(0.65, 0.48, 0.27);
+      vec3 cB = (id == B_SPRUCE) ? vec3(0.22, 0.14, 0.07) : vec3(0.52, 0.37, 0.20);
+      vec3 col = mix(cB, cA, grain * 0.7 + h * 0.3);
+      if (hSeam || vSeam) col *= 0.65;
+      m.albedo = col;
+      m.roughness = 0.74;
+      m.bump = (hSeam || vSeam) ? 0.15 : 0.65;
+    } else if (id == B_WINDOW) {
+      // Authentic framed cozy Minecraft cottage window
+      bool outerFrame = (px.x <= 1 || px.x >= 14 || px.y <= 1 || px.y >= 14);
+      bool mullion = (px.x == 7 || px.x == 8 || px.y == 7 || px.y == 8);
+      if (outerFrame || mullion) {
+        m.albedo = mix(vec3(0.26, 0.17, 0.09), vec3(0.35, 0.23, 0.13), h);
+        m.roughness = 0.75;
+        m.bump = 0.85;
+      } else {
+        // Warm glowing amber window glass!
+        vec2 paneD = abs(fpx - vec2(7.5));
+        float glowGrad = 1.0 - smoothstep(1.0, 7.0, length(paneD));
+        vec3 dayGlass = vec3(0.88, 0.74, 0.48);
+        vec3 warmGlass = mix(vec3(1.0, 0.62, 0.16), vec3(1.0, 0.92, 0.60), 0.45 + 0.55 * glowGrad);
+        m.albedo = mix(dayGlass, warmGlass, 0.45 + 0.55 * uEmissive);
+        m.roughness = 0.15;
+        float flicker = 0.94 + 0.06 * sin(uTime * 11.0 + float(cell.x + cell.z));
+        m.emissive = mix(0.45, 3.6, uEmissive) * flicker;
+        m.emColor = mix(vec3(1.0, 0.65, 0.20), vec3(1.0, 0.88, 0.52), glowGrad);
+      }
+    } else if (id == B_LAVA) {
+      // Scrolling incandescent 16x16 molten lava texture
+      float flowSpeed = (abs(normal.y) < 0.5) ? 4.8 : 1.6;
+      vec2 luv = uv + vec2(0.0, uTime * 0.12 * flowSpeed);
+      ivec2 lpx = ivec2(floor(fract(luv) * 16.0));
+      float n1 = vnoise2(vec2(lpx) * 0.45 + vec2(0.0, uTime * 0.8));
+      float n2 = hash12(vec2(lpx) + floor(uTime * 3.0) * 0.0);
+      float heat = clamp(n1 * 0.78 + n2 * 0.28, 0.0, 1.0);
+      vec3 crust = vec3(0.18, 0.025, 0.005);
+      vec3 molten = vec3(1.0, 0.20, 0.015);
+      vec3 core = vec3(1.0, 0.66, 0.14);
+      vec3 col = (heat < 0.38) ? mix(crust, molten, heat / 0.38) : mix(molten, core, (heat - 0.38) / 0.62);
+      m.albedo = col;
+      m.roughness = 0.35;
+      float surge = mix(0.95, 2.65, uEmissive);
+      m.emissive = surge * (0.38 + 0.85 * heat);
+      m.emColor = col;
+    } else if (id == B_BASALT) {
+      float streak = hash12(vec2(fpx.x, floor(fpx.y * 0.5)));
+      float v = mix(0.11, 0.22, streak * 0.65 + h * 0.35);
+      m.albedo = vec3(v, v * 0.98, v * 1.05);
+      m.roughness = 0.72;
+      m.bump = streak;
+    } else if (id == B_SNOW_GRASS) {
+      if (normal.y > 0.5) {
+        m.albedo = mix(vec3(0.88, 0.93, 0.99), vec3(0.97, 0.99, 1.0), h);
+        m.roughness = 0.55;
+      } else {
+        int fringe = 11 + int(floor(hash12(vec2(fpx.x, 2.3)) * 3.0));
+        if (px.y >= fringe) {
+          m.albedo = mix(vec3(0.86, 0.92, 0.98), vec3(0.96, 0.99, 1.0), h);
+        } else {
+          float v = mix(0.36, 0.50, h);
+          m.albedo = vec3(v, v * 1.02, v * 1.06);
+        }
+      }
+    } else if (id == B_GLOWSTONE) {
+      float cellG = hash12(floor(fpx * 0.5));
+      vec3 col = mix(vec3(0.82, 0.52, 0.16), vec3(1.0, 0.92, 0.58), cellG * 0.6 + h * 0.4);
+      m.albedo = col;
+      m.emissive = mix(0.9, 2.8, uEmissive);
+      m.emColor = col;
+    } else if (id == B_TORCH) {
+      if (subPart == 1) {
+        // Flickering torch flame!
+        float flk = 0.9 + 0.1 * sin(uTime * 23.0 + float(cell.x * 7 + cell.z * 3));
+        m.albedo = vec3(1.0, 0.88, 0.42);
+        m.emissive = mix(2.2, 6.2, uEmissive) * flk;
+        m.emColor = vec3(1.0, 0.66, 0.18);
+      } else {
+        m.albedo = mix(vec3(0.45, 0.30, 0.16), vec3(0.32, 0.21, 0.10), h);
+        if (fract(hitPos.y) > 0.52) m.albedo = vec3(0.14, 0.11, 0.09); // charred tip
+      }
+    } else if (id == B_LANTERN) {
+      vec3 lp = fract(hitPos);
+      bool iron = (lp.y < 0.14 || lp.y > 0.58 || (abs(lp.x - 0.5) > 0.16 && abs(lp.z - 0.5) > 0.16));
+      if (iron) {
+        m.albedo = vec3(0.16, 0.18, 0.22);
+        m.roughness = 0.35;
+      } else {
+        m.albedo = vec3(1.0, 0.82, 0.38);
+        m.emissive = mix(1.4, 4.8, uEmissive);
+        m.emColor = vec3(1.0, 0.68, 0.20);
+      }
+    }
+
+    // Minecraft block-breaking crack stages on the 4 hero blocks just before t=1.90s!
+    if (uTime >= 1.40 && uTime < 1.90 && isBreakableCell(cell)) {
+      float prog = clamp((uTime - 1.40) / 0.50, 0.0, 1.0);
+      vec2 q = fpx - vec2(7.5);
+      float ang = atan(q.y, q.x);
+      float rad = length(q);
+      float spoke = abs(sin(ang * 3.0 + floor(rad * 0.7) * 0.9));
+      float crackR = prog * 10.5;
+      if (rad < crackR && (spoke < 0.18 + prog * 0.18 || (rad < 2.2 * prog))) {
+        m.albedo *= 0.14;
+        m.emissive *= 0.2;
+      }
+      // Subtle crisp Minecraft block-selection wireframe highlight
+      if (px.x == 0 || px.x == 15 || px.y == 0 || px.y == 15) {
+        m.albedo = mix(m.albedo, vec3(0.06, 0.07, 0.09), 0.70);
+      }
+    }
+
+    return m;
+  }
+
+  // ============================================================
+  // VOXEL SMOOTH AMBIENT OCCLUSION (Classic Minecraft 4-Corner AO)
+  // ============================================================
+  float vertexAO(bool side1, bool side2, bool corner) {
+    if (side1 && side2) return 0.36;
+    float occ = (side1 ? 1.0 : 0.0) + (side2 ? 1.0 : 0.0) + (corner ? 1.0 : 0.0);
+    return 1.0 - occ * 0.21;
+  }
+
+  float computeVoxelAO(ivec3 cell, vec3 normal, vec3 hitPos) {
+    ivec3 n = ivec3(round(normal));
+    ivec3 base = cell + n;
+    ivec3 t1, t2;
+    vec2 uv;
+    vec3 f = fract(hitPos);
+    if (abs(normal.y) > 0.5) {
+      t1 = ivec3(1, 0, 0); t2 = ivec3(0, 0, 1); uv = vec2(f.x, f.z);
+    } else if (abs(normal.x) > 0.5) {
+      t1 = ivec3(0, 1, 0); t2 = ivec3(0, 0, 1); uv = vec2(f.y, f.z);
+    } else {
+      t1 = ivec3(1, 0, 0); t2 = ivec3(0, 1, 0); uv = vec2(f.x, f.y);
+    }
+
+    bool sXm = isSolidForAO(base - t1);
+    bool sXp = isSolidForAO(base + t1);
+    bool sYm = isSolidForAO(base - t2);
+    bool sYp = isSolidForAO(base + t2);
+
+    float a00 = vertexAO(sXm, sYm, isSolidForAO(base - t1 - t2));
+    float a10 = vertexAO(sXp, sYm, isSolidForAO(base + t1 - t2));
+    float a01 = vertexAO(sXm, sYp, isSolidForAO(base - t1 + t2));
+    float a11 = vertexAO(sXp, sYp, isSolidForAO(base + t1 + t2));
+
+    return mix(mix(a00, a10, uv.x), mix(a01, a11, uv.x), uv.y);
+  }
+
+  // ============================================================
+  // SKY, CUBIC SUN/MOON, STARS, AURORA & VOLUMETRIC CUBIC CLOUDS
+  // ============================================================
+  vec3 evalSky(vec3 rd, bool includeCelestial) {
+    float y = max(rd.y, 0.0);
+
+    // Day sky: rich vibrant Minecraft azure zenith to crisp sky-blue horizon
+    vec3 dayZenith  = vec3(0.035, 0.24, 0.86);
+    vec3 dayHorizon = vec3(0.32, 0.66, 0.98);
+    vec3 daySky = mix(dayHorizon, dayZenith, pow(y, 0.52));
+
+    // Golden sunset sky: deep royal-indigo zenith to blazing molten amber-gold horizon
+    vec3 setZenith  = vec3(0.05, 0.08, 0.28);
+    vec3 setMid     = vec3(0.58, 0.20, 0.28);
+    vec3 setHorizon = vec3(1.20, 0.48, 0.10);
+    vec3 setSky = mix(setHorizon, setMid, smoothstep(0.0, 0.24, y));
+    setSky = mix(setSky, setZenith, smoothstep(0.18, 0.78, y));
+
+    // Starry RTX night sky: deep midnight sapphire-indigo so stars, aurora & orange lava POP!
+    vec3 nightZenith  = vec3(0.004, 0.010, 0.042);
+    vec3 nightHorizon = vec3(0.018, 0.044, 0.118);
+    vec3 nightSky = mix(nightHorizon, nightZenith, pow(y, 0.55));
+
+    vec3 sky = mix(daySky, setSky, smoothstep(0.0, 0.55, uSunset));
+    sky = mix(sky, nightSky, smoothstep(0.45, 1.0, uSunset));
+
+    // Warm golden horizon band toward sun during sunset
+    float sunDot = max(dot(rd, uSunDir), 0.0);
+    sky += vec3(1.25, 0.56, 0.15) * pow(sunDot, 5.0) * (0.14 + 1.15 * uGolden) * (1.0 - uNight * 0.90);
+    sky += vec3(1.0, 0.86, 0.55) * pow(sunDot, 56.0) * (0.35 + 1.0 * uGolden) * (1.0 - uNight);
+
+    // Vivid crisp emerald-cyan & violet aurora ribbons waving across starry night sky!
+    if (uNight > 0.05 && rd.y > 0.05) {
+      vec2 aUv = rd.xz / (rd.y + 0.18);
+      float wave1 = sin(aUv.x * 1.4 + uTime * 0.28 + sin(aUv.y * 1.2) * 1.4);
+      float band1 = exp(-pow(abs(aUv.y + 1.10 + wave1 * 0.42), 2.0) * 3.4);
+      float curtain = 0.55 + 0.45 * sin(aUv.x * 7.5 - uTime * 0.8 + aUv.y * 2.0);
+      vec3 aurCol = mix(vec3(0.06, 0.88, 0.62), vec3(0.42, 0.26, 0.96), smoothstep(0.18, 0.52, rd.y));
+      sky += aurCol * band1 * curtain * uNight * 0.34 * smoothstep(0.05, 0.20, rd.y);
+    }
+
+    if (includeCelestial) {
+      // Crisp Cubic Minecraft Sun
+      if (uSunDir.y > -0.14) {
+        vec3 sRight = normalize(cross(vec3(0.0, 1.0, 0.0), uSunDir));
+        vec3 sUp = cross(uSunDir, sRight);
+        float sx = dot(rd, sRight);
+        float sy = dot(rd, sUp);
+        if (dot(rd, uSunDir) > 0.8 && max(abs(sx), abs(sy)) < 0.052) {
+          vec3 sunCol = mix(vec3(2.8, 2.55, 2.05), vec3(3.4, 1.45, 0.45), uGolden);
+          sky = sunCol * smoothstep(-0.12, 0.04, uSunDir.y);
+        }
+      }
+
+      // Crisp Cubic Minecraft Moon + Lunar Halo at night
+      if (uNight > 0.05) {
+        float mDot = max(dot(rd, uMoonDir), 0.0);
+        sky += vec3(0.28, 0.48, 0.88) * pow(mDot, 16.0) * 0.35 * uNight;
+        vec3 mRight = normalize(cross(vec3(0.0, 1.0, 0.0), uMoonDir));
+        vec3 mUp = cross(uMoonDir, mRight);
+        float mx = dot(rd, mRight);
+        float my = dot(rd, mUp);
+        if (dot(rd, uMoonDir) > 0.85 && max(abs(mx), abs(my)) < 0.045) {
+          vec2 mpx = floor((vec2(mx, my) / 0.045 + 1.0) * 4.0);
+          float crater = hash12(mpx + 4.2);
+          vec3 moonCol = mix(vec3(1.5, 1.7, 2.1), vec3(2.2, 2.35, 2.65), crater);
+          sky = mix(sky, moonCol, uNight);
+        }
+
+        // Crisp multi-scale twinkling pixel stars
+        if (rd.y > 0.04) {
+          vec2 sUv = rd.xz / (rd.y + 0.32) * 68.0;
+          vec2 sCell = floor(sUv);
+          float sr = hash12(sCell);
+          if (sr > 0.974) {
+            vec2 sf = fract(sUv) - 0.5;
+            if (max(abs(sf.x), abs(sf.y)) < 0.24) {
+              float tw = 0.65 + 0.35 * sin(uTime * (3.0 + sr * 15.0) + sr * 90.0);
+              vec3 stCol = mix(vec3(0.75, 0.88, 1.0), vec3(1.0, 0.90, 0.72), fract(sr * 37.0));
+              sky += stCol * (1.2 + 1.4 * fract(sr * 19.0)) * tw * uNight * smoothstep(0.04, 0.22, rd.y);
+            }
+          }
+        }
+      }
+    }
+
+    return sky;
+  }
+
+  // Volumetric Cubic Minecraft Clouds (slab at y = 52..55.5)
+  vec4 traceCubicClouds(vec3 ro, vec3 rd) {
+    if (rd.y < 0.025) return vec4(0.0);
+    float t0 = (52.0 - ro.y) / rd.y;
+    float t1 = (55.5 - ro.y) / rd.y;
+    if (t0 < 0.0 || t0 > 380.0) return vec4(0.0);
+
+    vec3 hit0 = ro + rd * t0;
+    vec2 wind = vec2(uTime * 1.1, uTime * 0.35);
+    float cScale = 9.0;
+
+    // Step across the cubic cloud layer (6 crisp steps)
+    for (int i = 0; i < 6; i++) {
+      float t = mix(t0, t1, (float(i) + 0.15) / 6.0);
+      vec3 p = ro + rd * t;
+      vec2 grid = floor((p.xz + wind) / cScale);
+      float n = vnoise2(grid * 0.28 + vec2(3.1, 7.4));
+      float n2 = hash12(grid);
+      bool isCloud = (n > 0.52 && n2 > 0.24);
+      if (isCloud) {
+        float fade = exp(-t * 0.0042) * smoothstep(0.025, 0.11, rd.y);
+        bool bottomFace = (i == 0);
+        // Sunlit top/side vs cool underside
+        vec3 dayTop = vec3(0.98, 1.00, 1.04);
+        vec3 dayBot = vec3(0.60, 0.72, 0.88);
+        vec3 setTop = vec3(1.32, 0.62, 0.26);
+        vec3 setBot = vec3(0.36, 0.18, 0.30);
+        vec3 ngtTop = vec3(0.08, 0.13, 0.26);
+        vec3 ngtBot = vec3(0.03, 0.05, 0.12);
+
+        vec3 topC = mix(mix(dayTop, setTop, smoothstep(0.0, 0.55, uSunset)), ngtTop, smoothstep(0.45, 1.0, uSunset));
+        vec3 botC = mix(mix(dayBot, setBot, smoothstep(0.0, 0.55, uSunset)), ngtBot, smoothstep(0.45, 1.0, uSunset));
+
+        // Subtle warm volcanic/torch under-glow at night
+        botC += vec3(0.14, 0.045, 0.01) * uNight;
+
+        vec3 col = bottomFace ? botC : mix(botC, topC, 0.78);
+        return vec4(col, fade * 0.92);
+      }
+    }
+    return vec4(0.0);
+  }
+
+  // ============================================================
+  // FAST DDA SHADOW RAY & HEIGHTMAP GOD-RAYS
+  // ============================================================
+  float traceShadow(vec3 ro, vec3 lightDir) {
+    vec3 safeD = vec3(
+      abs(lightDir.x) < 1e-6 ? 1e-6 : lightDir.x,
+      abs(lightDir.y) < 1e-6 ? 1e-6 : lightDir.y,
+      abs(lightDir.z) < 1e-6 ? 1e-6 : lightDir.z
+    );
+    vec3 stepDir = sign(safeD);
+    vec3 tDelta = abs(1.0 / safeD);
+    ivec3 cell = ivec3(floor(ro));
+    vec3 tMax = ((vec3(cell) + max(stepDir, 0.0)) - ro) / safeD;
+
+    for (int i = 0; i < 68; i++) {
+      if (tMax.x < tMax.y && tMax.x < tMax.z) {
+        tMax.x += tDelta.x; cell.x += int(stepDir.x);
+      } else if (tMax.y < tMax.z) {
+        tMax.y += tDelta.y; cell.y += int(stepDir.y);
+      } else {
+        tMax.z += tDelta.z; cell.z += int(stepDir.z);
+      }
+      if (cell.x < 0 || cell.x >= WORLD_SIZE.x || cell.y < 0 || cell.y >= WORLD_SIZE.y || cell.z < 0 || cell.z >= WORLD_SIZE.z) {
+        return 1.0;
+      }
+      uint id = getVoxel(cell);
+      if (id != B_AIR && id != B_WATER && id != B_TORCH && id != B_LANTERN && id != B_WINDOW) {
+        return 0.0;
+      }
+    }
+    return 1.0;
+  }
+
+  float heightmapVisibility(vec3 p, vec3 ldir) {
+    if (ldir.y <= 0.02) return 0.0;
+    for (int k = 1; k <= 5; k++) {
+      vec3 sp = p + ldir * (float(k) * 7.5);
+      if (sp.y >= 56.0) return 1.0;
+      vec2 huv = sp.xz / 128.0;
+      if (huv.x < 0.0 || huv.x > 1.0 || huv.y < 0.0 || huv.y > 1.0) return 1.0;
+      float th = texture(uHeightMap, huv).r * 63.75;
+      if (sp.y < th - 0.5) return 0.0;
+    }
+    return 1.0;
+  }
+
+  vec3 computeGodRays(vec3 ro, vec3 rd, float maxT) {
+    float sunVis = smoothstep(-0.08, 0.08, uSunDir.y);
+    float sDot = max(dot(rd, uSunDir), 0.0);
+    float phase = pow(sDot, 4.0) * 0.65 + pow(sDot, 16.0) * 1.1;
+    if (sunVis < 0.01 || phase < 0.02) return vec3(0.0);
+
+    float rayLen = min(maxT, 72.0);
+    float accum = 0.0;
+    for (int i = 0; i < 10; i++) {
+      float f = (float(i) + 0.5) / 10.0;
+      vec3 sp = ro + rd * (f * rayLen);
+      accum += heightmapVisibility(sp, uSunDir);
+    }
+    accum /= 10.0;
+
+    vec3 rayCol = mix(vec3(1.0, 0.92, 0.72), vec3(1.45, 0.60, 0.16), uGolden);
+    float strength = mix(0.055, 0.46, uGolden) * sunVis;
+    return rayCol * accum * phase * strength * smoothstep(4.0, 28.0, rayLen);
+  }
+
+  // ============================================================
+  // DYNAMIC RTX POINT LIGHT ACCUMULATION (Torches, Cabin, Lava!)
+  // ============================================================
+  vec3 evalPointLights(vec3 pos, vec3 normal, vec3 viewDir, float roughness, bool isWater) {
+    vec3 acc = vec3(0.0);
+    float burstT = uTime - 1.90;
+    float burstPow = (burstT >= 0.0 && burstT < 0.75) ? exp(-burstT * 5.2) * 3.8 : 0.0;
+
+    for (int i = 0; i < NUM_LIGHTS; i++) {
+      vec4 L = LIGHTS[i];
+      float ltype = L.w;
+      float intensity = 0.0;
+      vec3 lcol = vec3(1.0, 0.56, 0.16);
+      float radius = 16.0;
+
+      if (ltype < 0.5) {
+        // Torch / cabin warm amber light
+        float flk = 0.93 + 0.07 * sin(uTime * 15.0 + float(i) * 2.7);
+        intensity = mix(0.16, 2.25, uEmissive) * flk;
+        lcol = vec3(1.0, 0.50, 0.11);
+        radius = 16.5;
+      } else if (ltype < 1.5) {
+        // Molten lava cascade fiery orange-red radiance
+        float flk = 0.92 + 0.08 * sin(uTime * 11.0 + float(i) * 3.1);
+        intensity = mix(0.75, 5.2, uEmissive) * flk;
+        lcol = vec3(1.0, 0.30, 0.04);
+        radius = 32.0;
+      } else {
+        // Shatter burst cyan-gold flash at t=1.90s
+        if (burstPow <= 0.01) continue;
+        intensity = burstPow * 0.75;
+        lcol = vec3(0.28, 0.90, 1.0);
+        radius = 12.0;
+      }
+
+      vec3 toL = L.xyz - pos;
+      float d2 = dot(toL, toL);
+      if (d2 > radius * radius) continue;
+      float d = sqrt(max(d2, 0.001));
+      vec3 ld = toL / d;
+
+      float falloff = 1.0 / (1.0 + 0.085 * d + 0.028 * d2);
+      falloff *= clamp(1.0 - d / radius, 0.0, 1.0);
+
+      float ndl = max(dot(normal, ld), 0.0);
+      if (isWater) {
+        // Crisp shimmering orange/fiery RTX reflection streaks across dark water!
+        vec3 H = normalize(ld + viewDir);
+        float spec = pow(max(dot(normal, H), 0.0), 96.0) * 1.9 + pow(max(dot(normal, H), 0.0), 28.0) * 0.22;
+        acc += lcol * intensity * falloff * (0.06 * ndl + spec);
+      } else {
+        vec3 H = normalize(ld + viewDir);
+        float specPow = mix(48.0, 8.0, roughness);
+        float spec = pow(max(dot(normal, H), 0.0), specPow) * (1.0 - roughness) * 0.45;
+        acc += lcol * intensity * falloff * (ndl * 0.85 + 0.10 + spec);
+      }
+    }
+    return acc;
+  }
+
+  // ============================================================
+  // WATER RIPPLE NORMAL & CAUSTICS
+  // ============================================================
+  vec3 waterWaveNormal(vec3 p, vec3 baseN) {
+    if (abs(baseN.y) < 0.5) {
+      // Cascading waterfall vertical surface normal
+      float w1 = sin(p.y * 5.0 + uTime * 15.0 + p.z * 3.0);
+      float w2 = cos(p.y * 9.0 + uTime * 22.0 - p.z * 5.0);
+      vec3 tang = normalize(cross(baseN, vec3(0.0, 1.0, 0.0)));
+      return normalize(baseN + vec3(0.0, 0.08 * w1, 0.0) + tang * (0.09 * w2));
+    }
+    // Horizontal RTX lake / river ripples
+    vec2 q = p.xz;
+    float t = uTime;
+    float dx = 0.0, dz = 0.0;
+    float a1 = q.x * 1.15 + q.y * 0.72 + t * 2.3;
+    dx += cos(a1) * 0.042; dz += cos(a1) * 0.028;
+    float a2 = -q.x * 0.82 + q.y * 1.65 + t * 3.1;
+    dx -= cos(a2) * 0.026; dz += cos(a2) * 0.045;
+    float a3 = q.x * 2.6 - q.y * 2.1 + t * 4.4;
+    dx += cos(a3) * 0.016; dz -= cos(a3) * 0.014;
+    // Extra ripple rings near waterfall plunge (44.5, 55.5)
+    vec2 wf = q - vec2(44.5, 55.5);
+    float wfd = length(wf);
+    if (wfd < 14.0) {
+      float ring = cos(wfd * 3.2 - t * 9.5) * exp(-wfd * 0.18) * 0.09;
+      vec2 wfn = wf / max(wfd, 0.1);
+      dx += wfn.x * ring;
+      dz += wfn.y * ring;
+    }
+    return normalize(vec3(-dx, 1.0, -dz));
+  }
+
+  float waterCaustics(vec2 xz) {
+    float t = uTime * 1.5;
+    float c1 = sin(xz.x * 2.3 + t + sin(xz.y * 1.9 - t * 0.7));
+    float c2 = cos(xz.y * 2.7 - t * 1.2 + cos(xz.x * 2.1 + t * 0.9));
+    return pow(clamp(0.5 + 0.5 * c1 * c2, 0.0, 1.0), 3.0);
+  }
+
+  // ============================================================
+  // VOXEL DDA TRAVERSAL (Primary + Fast Reflection)
+  // ============================================================
+  struct Hit {
+    bool ok;
+    float t;
+    vec3 pos;
+    vec3 normal;
+    ivec3 cell;
+    uint id;
+    int subPart;
+  };
+
+  Hit traceDDA(vec3 ro, vec3 rd, int maxSteps, bool stopOnWater) {
+    Hit h;
+    h.ok = false;
+    h.t = 1e6;
+    h.id = B_AIR;
+    h.subPart = 0;
+
+    vec3 safeRd = vec3(
+      abs(rd.x) < 1e-6 ? 1e-6 : rd.x,
+      abs(rd.y) < 1e-6 ? 1e-6 : rd.y,
+      abs(rd.z) < 1e-6 ? 1e-6 : rd.z
+    );
+    vec3 invRd = 1.0 / safeRd;
+
+    // Intersect world AABB [0, 128] x [0, 64] x [0, 128]
+    vec3 bMin = vec3(0.001);
+    vec3 bMax = vec3(WORLD_SIZE) - vec3(0.001);
+    vec3 t0 = (bMin - ro) * invRd;
+    vec3 t1 = (bMax - ro) * invRd;
+    vec3 tmin = min(t0, t1);
+    vec3 tmax = max(t0, t1);
+    float tStart = max(0.0, max(max(tmin.x, tmin.y), tmin.z));
+    float tEnd = min(min(tmax.x, tmax.y), tmax.z);
+    if (tEnd <= tStart) return h;
+
+    vec3 startPos = ro + safeRd * (tStart + 0.0005);
+    ivec3 cell = ivec3(floor(startPos));
+    vec3 stepDir = sign(safeRd);
+    vec3 tDelta = abs(invRd);
+    vec3 tMax = ((vec3(cell) + max(stepDir, 0.0)) - startPos) * invRd;
+
+    float tCurr = 0.0;
+    vec3 lastN = vec3(0.0, 1.0, 0.0);
+
+    for (int i = 0; i < 185; i++) {
+      if (i >= maxSteps) break;
+      if (cell.x < 0 || cell.x >= WORLD_SIZE.x || cell.y < 0 || cell.y >= WORLD_SIZE.y || cell.z < 0 || cell.z >= WORLD_SIZE.z) {
+        break;
+      }
+
+      uint id = getVoxel(cell);
+      if (id != B_AIR && (stopOnWater || id != B_WATER)) {
+        // Sub-voxel precision blocks (Torch, Fence, Slab, Lantern)
+        if (id == B_TORCH || id == B_FENCE || id == B_SLAB || id == B_LANTERN) {
+          vec3 cMin = vec3(cell);
+          float subT;
+          vec3 subN;
+          if (id == B_TORCH) {
+            // Check glowing flame and thin wooden stick
+            float tf, ts; vec3 nf, ns;
+            bool hitF = intersectBox(ro, invRd, cMin + vec3(0.41, 0.62, 0.41), cMin + vec3(0.59, 0.86, 0.59), tf, nf);
+            bool hitS = intersectBox(ro, invRd, cMin + vec3(0.43, 0.0, 0.43), cMin + vec3(0.57, 0.62, 0.57), ts, ns);
+            if (hitF || hitS) {
+              h.ok = true;
+              if (hitF && (!hitS || tf < ts)) {
+                h.t = tf; h.normal = nf; h.subPart = 1;
+              } else {
+                h.t = ts; h.normal = ns; h.subPart = 0;
+              }
+              h.pos = ro + safeRd * h.t;
+              h.cell = cell;
+              h.id = id;
+              return h;
+            }
+          } else if (id == B_FENCE) {
+            if (intersectBox(ro, invRd, cMin + vec3(0.34, 0.0, 0.34), cMin + vec3(0.66, 1.0, 0.66), subT, subN)) {
+              h.ok = true; h.t = subT; h.normal = subN; h.pos = ro + safeRd * subT; h.cell = cell; h.id = id;
+              return h;
+            }
+          } else if (id == B_SLAB) {
+            if (intersectBox(ro, invRd, cMin + vec3(0.0, 0.0, 0.0), cMin + vec3(1.0, 0.5, 1.0), subT, subN)) {
+              h.ok = true; h.t = subT; h.normal = subN; h.pos = ro + safeRd * subT; h.cell = cell; h.id = id;
+              return h;
+            }
+          } else if (id == B_LANTERN) {
+            if (intersectBox(ro, invRd, cMin + vec3(0.30, 0.08, 0.30), cMin + vec3(0.70, 0.68, 0.70), subT, subN)) {
+              h.ok = true; h.t = subT; h.normal = subN; h.pos = ro + safeRd * subT; h.cell = cell; h.id = id;
+              return h;
+            }
+          }
+        } else {
+          h.ok = true;
+          h.t = tStart + tCurr + 0.0005;
+          h.pos = ro + safeRd * h.t;
+          h.normal = lastN;
+          h.cell = cell;
+          h.id = id;
+          return h;
+        }
+      }
+
+      if (tMax.x < tMax.y && tMax.x < tMax.z) {
+        tCurr = tMax.x; tMax.x += tDelta.x; cell.x += int(stepDir.x); lastN = vec3(-stepDir.x, 0.0, 0.0);
+      } else if (tMax.y < tMax.z) {
+        tCurr = tMax.y; tMax.y += tDelta.y; cell.y += int(stepDir.y); lastN = vec3(0.0, -stepDir.y, 0.0);
+      } else {
+        tCurr = tMax.z; tMax.z += tDelta.z; cell.z += int(stepDir.z); lastN = vec3(0.0, 0.0, -stepDir.z);
+      }
+    }
+    return h;
+  }
+
+  // ============================================================
+  // FULL RTX SURFACE SHADING
+  // ============================================================
+  vec3 shadeSolid(Hit hit, vec3 rd, bool fullQuality) {
+    MatInfo mat = sampleBlockTexture(hit.id, hit.cell, hit.pos, hit.normal, hit.subPart);
+    vec3 N = hit.normal;
+    vec3 V = -rd;
+
+    // Voxel smooth ambient occlusion
+    float ao = fullQuality && hit.id != B_TORCH && hit.id != B_LANTERN ? computeVoxelAO(hit.cell, N, hit.pos) : 0.85;
+
+    // Subtle micro-normal perturbation from 16x16 pixel relief
+    float micro = (mat.bump - 0.5) * 0.14;
+    vec3 Np = normalize(N + vec3(micro * (1.0 - abs(N.x)), micro * 0.4, micro * (1.0 - abs(N.z))));
+
+    // Sun & Moon directional lighting
+    float sunVis = smoothstep(-0.04, 0.10, uSunDir.y);
+    float ndSun = max(dot(Np, uSunDir), 0.0);
+    float sh = 1.0;
+    if (fullQuality && ndSun > 0.001 && sunVis > 0.01) {
+      sh = traceShadow(hit.pos + N * 0.02, uSunDir);
+    }
+
+    vec3 sunCol = mix(vec3(1.88, 1.74, 1.46), vec3(2.15, 0.80, 0.24), uGolden) * sunVis;
+    vec3 direct = sunCol * ndSun * sh;
+
+    // Crisp silvery-blue moonlight rim lighting at night (keeps night vivid & readable!)
+    float ndMoon = max(dot(Np, uMoonDir), 0.0);
+    float mSh = 1.0;
+    if (fullQuality && uNight > 0.15 && ndMoon > 0.001) {
+      mSh = traceShadow(hit.pos + N * 0.02, uMoonDir);
+    }
+    vec3 moonCol = vec3(0.20, 0.36, 0.72) * uNight;
+    direct += moonCol * ndMoon * (0.30 + 0.70 * mSh);
+
+    // Specular highlight on wet/ore/stone/wood surfaces
+    vec3 Hsun = normalize(uSunDir + V);
+    float specP = mix(64.0, 12.0, mat.roughness);
+    float spec = pow(max(dot(Np, Hsun), 0.0), specP) * (1.0 - mat.roughness) * sh * sunVis * 0.48;
+    vec3 Hmoon = normalize(uMoonDir + V);
+    float mSpec = pow(max(dot(Np, Hmoon), 0.0), 32.0) * (1.0 - mat.roughness) * uNight * 0.22;
+
+    // Hemispheric sky + bounce ambient (crisp cool-blue shadows in daylight, rich midnight indigo at night)
+    vec3 skyAmbDay = mix(vec3(0.14, 0.24, 0.40), vec3(0.32, 0.54, 0.86), N.y * 0.5 + 0.5);
+    vec3 skyAmbSet = mix(vec3(0.18, 0.10, 0.16), vec3(0.46, 0.24, 0.20), N.y * 0.5 + 0.5);
+    vec3 skyAmbNgt = mix(vec3(0.024, 0.044, 0.105), vec3(0.055, 0.110, 0.245), N.y * 0.5 + 0.5);
+    vec3 amb = mix(skyAmbDay, skyAmbSet, smoothstep(0.0, 0.55, uSunset));
+    amb = mix(amb, skyAmbNgt, smoothstep(0.45, 1.0, uSunset));
+
+    // Directional face contrast (classic Minecraft subtle side shading)
+    float faceShade = (N.y > 0.5) ? 1.05 : (abs(N.x) > 0.5 ? 0.88 : (abs(N.z) > 0.5 ? 0.94 : 0.75));
+
+    // Dynamic RTX Point Lights (Torches, Cabin Windows, Lava Cascade, Burst!)
+    vec3 ptLight = evalPointLights(hit.pos, N, V, mat.roughness, false);
+
+    vec3 col = mat.albedo * ((direct + amb * ao * faceShade) + ptLight);
+    col += sunCol * spec + moonCol * mSpec;
+    col += mat.emColor * mat.emissive;
+
+    // Crisp aerial perspective fog (clean & clear in daylight, dramatic in sunset, deep sapphire at night!)
+    vec3 fogDay = vec3(0.38, 0.68, 0.98);
+    vec3 fogSet = vec3(0.95, 0.44, 0.18);
+    vec3 fogNgt = vec3(0.016, 0.038, 0.105);
+    vec3 fogCol = mix(mix(fogDay, fogSet, smoothstep(0.0, 0.55, uSunset)), fogNgt, smoothstep(0.45, 1.0, uSunset));
+    float fogDens = mix(0.000022, 0.000048, uGolden);
+    float fogAmt = 1.0 - exp(-hit.t * hit.t * fogDens);
+    col = mix(col, fogCol, clamp(fogAmt, 0.0, 0.62));
+
+    return col;
+  }
+
+  // ============================================================
+  // REAL-TIME RTX REFLECTIVE WATER & CASCADING WATERFALL
+  // ============================================================
+  vec3 shadeWater(Hit wHit, vec3 rd) {
+    bool isWaterfall = (abs(wHit.normal.y) < 0.5);
+    vec3 wN = waterWaveNormal(wHit.pos, wHit.normal);
+    vec3 V = -rd;
+    float ndv = clamp(dot(wN, V), 0.0, 1.0);
+    float fresnel = 0.04 + 0.96 * pow(1.0 - ndv, 4.2);
+    fresnel = clamp(fresnel * 1.15 + 0.06, 0.0, 0.96);
+
+    // 1. REAL RAYTRACED REFLECTION RAY!
+    vec3 reflDir = reflect(rd, wN);
+    if (!isWaterfall && reflDir.y < 0.01) reflDir.y = abs(reflDir.y) + 0.01;
+
+    vec3 reflCol = evalSky(reflDir, true);
+    vec4 rCloud = traceCubicClouds(wHit.pos, reflDir);
+    reflCol = mix(reflCol, rCloud.rgb, rCloud.a);
+
+    Hit rHit = traceDDA(wHit.pos + wHit.normal * 0.03, reflDir, 76, false);
+    if (rHit.ok) {
+      reflCol = shadeSolid(rHit, reflDir, false);
+    }
+
+    // 2. REFRACTION & UNDERWATER DEPTH + CAUSTICS
+    vec3 refrCol;
+    if (isWaterfall) {
+      // Sparkling cascading turquoise + foaming white 16x16 waterfall!
+      vec2 wuv = computeFaceUV(wHit.pos, wHit.normal);
+      float scroll = fract(wuv.y + uTime * 1.65);
+      ivec2 px = ivec2(floor(vec2(wuv.x, scroll) * 16.0));
+      float streak = hash12(vec2(float(px.x), floor(float(px.y) * 0.25)));
+      float foam = smoothstep(0.60, 0.95, streak) + smoothstep(18.5, 15.0, wHit.pos.y) * 0.65;
+      foam = clamp(foam, 0.0, 1.0);
+      vec3 wfAqua = mix(vec3(0.14, 0.58, 0.78), vec3(0.06, 0.22, 0.42), uNight);
+      vec3 wfFoam = mix(vec3(0.92, 0.97, 1.0), vec3(0.42, 0.62, 0.88), uNight);
+      refrCol = mix(wfAqua, wfFoam, foam * 0.72);
+      // Waterfall picks up glowing cove torchlight!
+      refrCol += evalPointLights(wHit.pos, wN, V, 0.35, false) * 0.6;
+      fresnel *= 0.42;
+    } else {
+      // Trace short ray into submerged riverbed for real depth tint + caustics
+      vec3 refrDir = refract(rd, wN, 0.75);
+      if (length(refrDir) < 0.01) refrDir = rd;
+      Hit bed = traceDDA(wHit.pos + refrDir * 0.06, refrDir, 18, false);
+      float depth = bed.ok ? bed.t : 6.0;
+      vec3 bedCol = vec3(0.06, 0.22, 0.30);
+      if (bed.ok) {
+        MatInfo bm = sampleBlockTexture(bed.id, bed.cell, bed.pos, bed.normal, 0);
+        float caust = waterCaustics(bed.pos.xz) * smoothstep(-0.02, 0.15, uSunDir.y);
+        vec3 bedLight = mix(vec3(0.95, 0.98, 1.0), vec3(0.16, 0.28, 0.48), uNight);
+        bedCol = bm.albedo * bedLight * (0.75 + 0.65 * caust);
+      }
+      vec3 waterTint = mix(vec3(0.03, 0.30, 0.48), vec3(0.008, 0.035, 0.095), uNight);
+      float absorb = exp(-depth * 0.46);
+      refrCol = mix(waterTint, bedCol, absorb);
+      // White foam ring right at waterfall splash zone!
+      float wfDist = length(wHit.pos.xz - vec2(44.5, 55.5));
+      if (wfDist < 4.5) {
+        float spFoam = (1.0 - smoothstep(0.8, 4.5, wfDist)) * (0.55 + 0.45 * sin(wfDist * 5.0 - uTime * 11.0));
+        refrCol = mix(refrCol, mix(vec3(0.92, 0.98, 1.0), vec3(0.28, 0.46, 0.72), uNight), clamp(spFoam, 0.0, 0.85));
+      }
+    }
+
+    vec3 col = mix(refrCol, reflCol, fresnel);
+
+    // 3. CRISP SUN, MOON & DYNAMIC TORCH/LAVA SPECULAR SHIMMER!
+    float sunVis = smoothstep(-0.04, 0.12, uSunDir.y);
+    if (sunVis > 0.01) {
+      vec3 Hs = normalize(uSunDir + V);
+      float sSpec = pow(max(dot(wN, Hs), 0.0), 260.0) * 3.4 + pow(max(dot(wN, Hs), 0.0), 72.0) * 0.22;
+      vec3 sCol = mix(vec3(1.5, 1.38, 1.15), vec3(2.2, 0.90, 0.28), uGolden);
+      col += sCol * sSpec * sunVis;
+    }
+    if (uNight > 0.05) {
+      vec3 Hm = normalize(uMoonDir + V);
+      float mSpec = pow(max(dot(wN, Hm), 0.0), 260.0) * 0.72;
+      col += vec3(0.35, 0.62, 1.0) * mSpec * uNight;
+    }
+    // Blazing orange torch, cabin window & molten lava reflection columns on water!
+    col += evalPointLights(wHit.pos, wN, V, 0.1, true);
+
+    // Horizon distance fog
+    vec3 fogDay = vec3(0.38, 0.68, 0.98);
+    vec3 fogSet = vec3(0.95, 0.44, 0.18);
+    vec3 fogNgt = vec3(0.016, 0.038, 0.105);
+    vec3 fogCol = mix(mix(fogDay, fogSet, smoothstep(0.0, 0.55, uSunset)), fogNgt, smoothstep(0.45, 1.0, uSunset));
+    float fogAmt = 1.0 - exp(-wHit.t * wHit.t * 0.000024);
+    col = mix(col, fogCol, clamp(fogAmt, 0.0, 0.58));
+
+    return col;
+  }
+
+  // Subtle voxel torch & lava air glow halo so torches look warm and luminous
+  vec3 evalLightHalos(vec3 ro, vec3 rd, float hitT) {
+    vec3 halo = vec3(0.0);
+    float burstT = uTime - 1.90;
+    for (int i = 4; i < NUM_LIGHTS; i++) {
+      vec4 L = LIGHTS[i];
+      vec3 toL = L.xyz - ro;
+      float proj = dot(toL, rd);
+      if (proj < 0.5 || proj > hitT + 0.4) continue;
+      vec3 closest = ro + rd * proj;
+      float d = length(closest - L.xyz);
+      if (L.w < 0.5) {
+        // Torch halo
+        float g = exp(-d * 2.4) * mix(0.08, 0.52, uEmissive);
+        halo += vec3(1.0, 0.56, 0.15) * g;
+      } else if (L.w < 1.5) {
+        // Lava heat haze glow
+        float g = exp(-d * 0.42) * mix(0.05, 0.34, uEmissive);
+        halo += vec3(1.0, 0.32, 0.05) * g;
+      } else if (burstT >= 0.0 && burstT < 0.40) {
+        // Crisp impact flash burst at t=1.90s!
+        float bEnv = exp(-burstT * 12.0);
+        float g = exp(-d * 1.35) * bEnv * 0.55;
+        halo += vec3(0.35, 0.92, 1.0) * g;
+      }
+    }
+    return halo;
+  }
+
+  void main() {
+    vec2 ndc = vUv * 2.0 - 1.0;
+    vec3 rd = normalize(uCamFwd + ndc.x * uAspect * uTanHalfFov * uCamRight + ndc.y * uTanHalfFov * uCamUp);
+    vec3 ro = uCamPos;
+
+    Hit hit = traceDDA(ro, rd, 185, true);
+    vec3 col;
+    float finalT = 260.0;
+
+    if (hit.ok) {
+      finalT = hit.t;
+      if (hit.id == B_WATER) {
+        col = shadeWater(hit, rd);
+      } else {
+        col = shadeSolid(hit, rd, true);
+      }
+    } else if (rd.y < -0.001 && ro.y > WATER_SURF) {
+      // Seamless extended ocean/river horizon beyond grid
+      float tW = (WATER_SURF - ro.y) / rd.y;
+      finalT = min(tW, 240.0);
+      Hit infW;
+      infW.ok = true;
+      infW.t = tW;
+      infW.pos = ro + rd * tW;
+      infW.normal = vec3(0.0, 1.0, 0.0);
+      infW.cell = ivec3(floor(infW.pos));
+      infW.id = B_WATER;
+      infW.subPart = 0;
+      col = shadeWater(infW, rd);
+    } else {
+      col = evalSky(rd, true);
+      // Distant stepped voxel mountain silhouettes along horizon
+      if (rd.y >= -0.002 && rd.y < 0.14) {
+        float az = atan(rd.x, -rd.z);
+        float qAz = floor(az * 24.0) / 24.0;
+        float mh = 0.025 + 0.055 * vnoise2(vec2(qAz * 6.0, 2.3)) + 0.025 * sin(qAz * 9.0 + 1.2);
+        if (rd.y < mh) {
+          vec3 mDay = vec3(0.44, 0.67, 0.92);
+          vec3 mSet = vec3(0.48, 0.24, 0.28);
+          vec3 mNgt = vec3(0.045, 0.095, 0.21);
+          vec3 mCol = mix(mix(mDay, mSet, smoothstep(0.0, 0.55, uSunset)), mNgt, smoothstep(0.45, 1.0, uSunset));
+          col = mix(col, mCol, 0.85);
+        }
+      }
+      vec4 cld = traceCubicClouds(ro, rd);
+      col = mix(col, cld.rgb, cld.a);
+    }
+
+    // Add volumetric sun god-rays & warm torch/lava air halos
+    col += computeGodRays(ro, rd, finalT);
+    col += evalLightHalos(ro, rd, finalT);
+
+    // Write exact perspective gl_FragDepth so Pass 2 3D debris cubes & sparks depth-occlude cleanly!
+    float depthZ = 0.99999;
+    if (finalT < 250.0) {
+      vec3 hp = ro + rd * finalT;
+      float vz = dot(hp - uCamPos, uCamFwd);
+      if (vz > uNear) {
+        float clipZ = vz * (uFar + uNear) / (uFar - uNear) - (2.0 * uFar * uNear) / (uFar - uNear);
+        depthZ = clamp((clipZ / vz) * 0.5 + 0.5, 0.0, 0.99998);
+      }
+    }
+    gl_FragDepth = depthZ;
+    fragColor = vec4(max(col, vec3(0.0)), 1.0);
+  }`;
+
+  // ============================================================
+  // PASS 2A: 96 INSTANCED 3D SPINNING MINI-VOXEL DEBRIS CUBES
+  // ============================================================
+  const DEBRIS_VS = `#version 300 es
+  precision highp float;
+
+  layout(location = 0) in vec3 aPos;
+  layout(location = 1) in vec3 aNormal;
+  layout(location = 2) in vec2 aUv;
+
+  uniform float uTime;
+  uniform vec3 uCamPos;
+  uniform vec3 uCamRight;
+  uniform vec3 uCamUp;
+  uniform vec3 uCamFwd;
+  uniform float uTanHalfFov;
+  uniform float uAspect;
+  uniform float uNear;
+  uniform float uFar;
+
+  out vec3 vNormal;
+  out vec2 vUv;
+  out float vMatType;
+  out float vSeed;
+
+  float hash1(float n) { return fract(sin(n * 127.1 + 311.7) * 43758.5453); }
+
+  mat3 rotXYZ(vec3 a) {
+    vec3 c = cos(a), s = sin(a);
+    mat3 rx = mat3(1.0, 0.0, 0.0, 0.0, c.x, -s.x, 0.0, s.x, c.x);
+    mat3 ry = mat3(c.y, 0.0, s.y, 0.0, 1.0, 0.0, -s.y, 0.0, c.y);
+    mat3 rz = mat3(c.z, -s.z, 0.0, s.z, c.z, 0.0, 0.0, 0.0, 1.0);
+    return rz * ry * rx;
+  }
+
+  void main() {
+    float dt = uTime - 1.90;
+    if (dt < 0.0 || dt > 3.8) {
+      gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+      return;
+    }
+
+    int id = gl_InstanceID;
+    int blockIdx = id % 4;
+    float fi = float(id);
+
+    // 4 broken hero block centers
+    vec3 origins[4] = vec3[4](
+      vec3(59.5, 20.5, 88.5), // Gold Ore
+      vec3(60.5, 20.5, 88.5), // Glowstone
+      vec3(61.5, 20.5, 88.5), // Mossy Cobble
+      vec3(60.5, 21.5, 88.5)  // Diamond Ore
+    );
+    vec3 basePos = origins[blockIdx];
+
+    // Deterministic sub-voxel offset inside the broken block
+    vec3 localOff = vec3(
+      hash1(fi * 1.13 + 0.7) - 0.5,
+      hash1(fi * 2.37 + 1.9) - 0.5,
+      hash1(fi * 3.71 + 4.3) - 0.5
+    ) * 0.85;
+
+    // Explosive 3D radial velocity (biased slightly outward & toward camera for thrilling parallax!)
+    vec3 dir = normalize(localOff + vec3(
+      (hash1(fi * 5.1) - 0.5) * 0.9,
+      0.35 + hash1(fi * 6.7) * 0.85,
+      0.45 + (hash1(fi * 7.9) - 0.35) * 1.2
+    ));
+    float speed = 3.2 + hash1(fi * 9.3) * 5.4;
+    vec3 vel = dir * speed;
+
+    // Parabolic gravity + subtle ground/water bounce
+    float grav = 12.8;
+    vec3 worldPos = basePos + localOff + vel * dt - vec3(0.0, 0.5 * grav * dt * dt, 0.0);
+    if (worldPos.y < 15.15) {
+      worldPos.y = 15.15 + abs(worldPos.y - 15.15) * 0.25;
+    }
+
+    // Crisp mini-voxel size (shrinks gently near end of life)
+    float scale = (0.14 + hash1(fi * 11.7) * 0.13) * (1.0 - smoothstep(2.6, 3.8, dt));
+
+    // Rapid 3D tumble rotation
+    vec3 angVel = (vec3(hash1(fi * 13.1), hash1(fi * 17.3), hash1(fi * 19.7)) - 0.5) * 14.0;
+    mat3 R = rotXYZ(angVel * dt + vec3(fi));
+
+    vec3 wP = worldPos + (R * (aPos * scale));
+    vNormal = normalize(R * aNormal);
+    vUv = aUv;
+    vMatType = float(blockIdx);
+    vSeed = hash1(fi * 23.3);
+
+    // Exact same projection math as Pass 1 raytracer!
+    vec3 d = wP - uCamPos;
+    float vx = dot(d, uCamRight);
+    float vy = dot(d, uCamUp);
+    float vz = dot(d, uCamFwd);
+    if (vz < uNear) {
+      gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+      return;
+    }
+    float clipX = vx / (uAspect * uTanHalfFov);
+    float clipY = vy / uTanHalfFov;
+    float clipZ = vz * (uFar + uNear) / (uFar - uNear) - (2.0 * uFar * uNear) / (uFar - uNear);
+    gl_Position = vec4(clipX, clipY, clipZ, vz);
+  }`;
+
+  const DEBRIS_FS = `#version 300 es
+  precision highp float;
+
+  in vec3 vNormal;
+  in vec2 vUv;
+  in float vMatType;
+  in float vSeed;
+
+  uniform vec3 uSunDir;
+  out vec4 fragColor;
+
+  float hash12(vec2 p) {
+    vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.x + p3.y) * p3.z);
+  }
+
+  void main() {
+    // Crisp 4x4 Minecraft pixel-art mini-voxel shard texture
+    vec2 px = floor(vUv * 4.0);
+    float h = hash12(px + vec2(vSeed * 19.0, vMatType * 7.0));
+    vec3 albedo = vec3(0.5);
+    vec3 emis = vec3(0.0);
+
+    if (vMatType < 0.5) {
+      // Gold Ore shard
+      bool nugget = (h > 0.52);
+      albedo = nugget ? mix(vec3(0.95, 0.72, 0.14), vec3(1.0, 0.94, 0.45), h) : vec3(0.45 + h * 0.12);
+      if (nugget) emis = vec3(0.45, 0.30, 0.05);
+    } else if (vMatType < 1.5) {
+      // Glowstone shard
+      albedo = mix(vec3(0.92, 0.60, 0.18), vec3(1.0, 0.95, 0.62), h);
+      emis = albedo * 1.45;
+    } else if (vMatType < 2.5) {
+      // Mossy Cobble shard
+      albedo = (h > 0.55) ? mix(vec3(0.18, 0.48, 0.14), vec3(0.32, 0.66, 0.20), h) : vec3(0.36 + h * 0.22);
+    } else {
+      // Diamond Ore shard!
+      bool gem = (h > 0.42);
+      albedo = gem ? mix(vec3(0.16, 0.88, 0.98), vec3(0.75, 1.0, 1.0), h) : vec3(0.42 + h * 0.14);
+      if (gem) emis = vec3(0.24, 0.95, 1.0) * 1.25;
+    }
+
+    vec3 N = normalize(vNormal);
+    float ndl = max(dot(N, uSunDir), 0.0);
+    vec3 lit = albedo * (vec3(0.46, 0.60, 0.80) + vec3(1.55, 1.44, 1.24) * ndl) + emis;
+    fragColor = vec4(lit, 1.0);
+  }`;
+
+  // ============================================================
+  // PASS 2B: SPARKS, WATERFALL MIST, CHIMNEY SMOKE & NIGHT EMBERS
+  // ============================================================
+  const PARTICLE_VS = `#version 300 es
+  precision highp float;
+
+  layout(location = 0) in vec2 aQuad;
+
+  uniform float uTime;
+  uniform float uEmissive;
+  uniform float uNight;
+  uniform int uPassMode;
+  uniform vec3 uCamPos;
+  uniform vec3 uCamRight;
+  uniform vec3 uCamUp;
+  uniform vec3 uCamFwd;
+  uniform float uTanHalfFov;
+  uniform float uAspect;
+  uniform float uNear;
+  uniform float uFar;
+
+  out vec2 vQuad;
+  out vec4 vColor;
+
+  float hash1(float n) { return fract(sin(n * 127.1 + 311.7) * 43758.5453); }
+
+  void main() {
+    int id = gl_InstanceID;
+    bool isSoft = (id >= 80 && id < 152);
+    if ((uPassMode == 0 && !isSoft) || (uPassMode == 1 && isSoft)) {
+      gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+      return;
+    }
+    float fi = float(id);
+    vec3 wPos = vec3(0.0);
+    float size = 0.0;
+    vec4 col = vec4(0.0);
+
+    if (id < 80) {
+      // 80 Crisp Shatter Burst Sparks (t = 1.90s .. 3.45s)
+      float dt = uTime - 1.90;
+      if (dt >= 0.0 && dt < 1.55) {
+        vec3 orig = vec3(60.2, 20.8, 88.5) + (vec3(hash1(fi*1.3), hash1(fi*2.7), hash1(fi*4.1)) - 0.5) * 1.4;
+        vec3 dir = normalize(vec3(hash1(fi*5.3)-0.5, hash1(fi*6.9)-0.12, hash1(fi*8.1)-0.30));
+        float spd = 4.6 + hash1(fi*9.7) * 8.2;
+        float drag = (1.0 - exp(-dt * 2.1)) / 2.1;
+        wPos = orig + dir * spd * drag - vec3(0.0, 2.8 * dt * dt, 0.0);
+        float fade = (1.0 - smoothstep(0.55, 1.55, dt));
+        size = (0.032 + hash1(fi*11.1) * 0.042) * fade;
+        vec3 c = (id % 3 == 0) ? vec3(0.25, 0.96, 1.0) : ((id % 3 == 1) ? vec3(1.0, 0.78, 0.20) : vec3(1.0, 0.92, 0.68));
+        col = vec4(c * 2.4, fade * 0.92);
+      }
+    } else if (id < 128) {
+      // 48 Waterfall Mist Voxel Puffs at base of waterfall (44.5, 15.4, 55.5)
+      float k = float(id - 80);
+      float life = fract(uTime * (0.36 + hash1(k*3.1)*0.22) + hash1(k*7.3));
+      vec3 base = vec3(44.6 + (hash1(k*1.7)-0.5)*2.4, 15.3, 55.5 + (hash1(k*2.9)-0.5)*3.4);
+      wPos = base + vec3(life * (1.2 + hash1(k*4.3)*1.6), life * (2.6 + hash1(k*5.1)*2.0), (hash1(k*6.1)-0.5)*life*2.0);
+      float env = sin(life * 3.14159);
+      size = (0.22 + life * 0.34) * env;
+      vec3 mistDay = vec3(0.86, 0.94, 1.0);
+      vec3 mistNgt = vec3(0.28, 0.44, 0.68);
+      col = vec4(mix(mistDay, mistNgt, uNight), env * 0.32);
+    } else if (id < 152) {
+      // 24 Cozy Cabin Chimney Voxel Smoke Cubes (83.5, 28.5, 56.5)
+      float k = float(id - 128);
+      float life = fract(uTime * 0.22 + hash1(k*5.7));
+      wPos = vec3(83.5, 28.4, 56.5) + vec3(life * 2.2 + sin(uTime + k)*0.25, life * 6.2, life * 0.9);
+      float env = sin(life * 3.14159);
+      size = (0.18 + life * 0.38) * env;
+      vec3 smk = mix(vec3(0.76, 0.79, 0.84), vec3(0.32, 0.34, 0.44), uNight);
+      col = vec4(smk, env * 0.34);
+    } else if (id < 216) {
+      // 64 Rising Molten Lava & Torch Embers (glowing brightly at sunset/night!)
+      float k = float(id - 152);
+      float life = fract(uTime * (0.28 + hash1(k*2.3)*0.25) + hash1(k*8.9));
+      bool isLava = (id < 196);
+      vec3 base;
+      if (isLava) {
+        base = vec3(75.5 + hash1(k*1.9)*5.0, 16.5 + hash1(k*3.7)*17.0, 41.0 + hash1(k*4.3)*5.5);
+      } else {
+        int ti = id % 4;
+        vec3 tPos[4] = vec3[4](vec3(68.5,18.0,58.5), vec3(68.5,18.0,61.5), vec3(46.5,18.0,59.5), vec3(73.5,19.0,72.5));
+        base = tPos[ti];
+      }
+      wPos = base + vec3(sin(uTime*2.0 + k)*0.7, life * (isLava ? 7.5 : 3.2), cos(uTime*1.7 + k)*0.7);
+      float env = sin(life * 3.14159);
+      float vis = mix(0.25, 1.0, uEmissive);
+      size = (isLava ? 0.085 : 0.06) * env * vis;
+      col = vec4(mix(vec3(1.0, 0.38, 0.06), vec3(1.0, 0.85, 0.30), hash1(k*9.1)) * 3.2, env * vis);
+    } else {
+      // 28 Lakeside Fireflies / Sunlit Dust Motes
+      float k = float(id - 216);
+      float ang = uTime * (0.4 + hash1(k*3.3)*0.4) + k * 2.1;
+      wPos = vec3(
+        50.0 + hash1(k*1.3)*30.0 + sin(ang)*1.8,
+        16.2 + hash1(k*2.7)*5.5 + cos(ang*1.3)*0.7,
+        48.0 + hash1(k*4.9)*28.0 + cos(ang)*1.8
+      );
+      float pulse = 0.55 + 0.45 * sin(uTime * 4.5 + k * 5.0);
+      size = (0.055 + 0.035 * uNight) * pulse;
+      vec3 cDay = vec3(1.0, 0.95, 0.72) * 0.9;
+      vec3 cNgt = mix(vec3(1.0, 0.76, 0.24), vec3(0.42, 1.0, 0.62), hash1(k*6.1)) * 2.8;
+      col = vec4(mix(cDay, cNgt, uNight), (0.35 + 0.60 * uNight) * pulse);
+    }
+
+    if (size <= 0.001) {
+      gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+      return;
+    }
+
+    vec3 billP = wPos + (uCamRight * aQuad.x + uCamUp * aQuad.y) * size;
+    vec3 d = billP - uCamPos;
+    float vx = dot(d, uCamRight);
+    float vy = dot(d, uCamUp);
+    float vz = dot(d, uCamFwd);
+    if (vz < uNear) {
+      gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+      return;
+    }
+    float clipX = vx / (uAspect * uTanHalfFov);
+    float clipY = vy / uTanHalfFov;
+    float clipZ = vz * (uFar + uNear) / (uFar - uNear) - (2.0 * uFar * uNear) / (uFar - uNear);
+    gl_Position = vec4(clipX, clipY, clipZ, vz);
+    vQuad = aQuad;
+    vColor = col;
+  }`;
+
+  const PARTICLE_FS = `#version 300 es
+  precision highp float;
+  in vec2 vQuad;
+  in vec4 vColor;
+  out vec4 fragColor;
+  void main() {
+    // Crisp square Minecraft pixel particle with soft inner glow
+    float edge = max(abs(vQuad.x), abs(vQuad.y));
+    float mask = 1.0 - smoothstep(0.75, 1.0, edge);
+    if (mask <= 0.01) discard;
+    fragColor = vec4(vColor.rgb, vColor.a * mask);
+  }`;
+
+  // ============================================================
+  // PASS 3: BLOOM BRIGHT-PASS & SEPARABLE GAUSSIAN BLUR
+  // ============================================================
+  const BRIGHT_FS = `#version 300 es
+  precision highp float;
+  in vec2 vUv;
+  uniform sampler2D uScene;
+  out vec4 fragColor;
+  void main() {
+    vec3 c = texture(uScene, vUv).rgb;
+    float lum = dot(c, vec3(0.2126, 0.7152, 0.0722));
+    float knee = smoothstep(1.38, 2.65, lum);
+    fragColor = vec4(c * knee * 0.78, 1.0);
+  }`;
+
+  const BLUR_FS = `#version 300 es
+  precision highp float;
+  in vec2 vUv;
+  uniform sampler2D uTex;
+  uniform vec2 uStep;
+  out vec4 fragColor;
+  void main() {
+    const float w[5] = float[5](0.227027, 0.1945946, 0.1216216, 0.054054, 0.016216);
+    vec3 acc = texture(uTex, vUv).rgb * w[0];
+    for (int i = 1; i < 5; i++) {
+      vec2 off = uStep * float(i);
+      acc += texture(uTex, vUv + off).rgb * w[i];
+      acc += texture(uTex, vUv - off).rgb * w[i];
+    }
+    fragColor = vec4(acc, 1.0);
+  }`;
+
+  // ============================================================
+  // PASS 4: CINEMA ACES TONE MAPPING + BLOOM + SUBTLE CROSSHAIR
+  // ============================================================
+  const COMPOSITE_FS = `#version 300 es
+  precision highp float;
+  in vec2 vUv;
+  uniform sampler2D uScene;
+  uniform sampler2D uBloom;
+  uniform vec2 uRes;
+  uniform float uTime;
+  uniform float uNight;
+  out vec4 fragColor;
+
+  vec3 aces(vec3 x) {
+    const float a = 2.51;
+    const float b = 0.03;
+    const float c = 2.43;
+    const float d = 0.59;
+    const float e = 0.14;
+    return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
+  }
+
+  void main() {
+    vec3 col = texture(uScene, vUv).rgb;
+    vec3 bloom = texture(uBloom, vUv).rgb;
+    col += bloom * mix(0.30, 0.65, uNight);
+
+    // Calibrated cinema exposure (crisp vibrant daylight, lush deep starry night, zero whiteout)
+    float exposure = mix(0.92, 1.06, uNight);
+    col = aces(col * exposure);
+
+    // Crisp vibrancy & contrast polish
+    float luma = dot(col, vec3(0.2126, 0.7152, 0.0722));
+    col = mix(vec3(luma), col, 1.20);
+
+    // Soft cinema vignette
+    vec2 vig = (vUv - 0.5) * vec2(1.0, 1.05);
+    col *= 1.0 - dot(vig, vig) * 0.24;
+
+    // Gamma encode (sRGB)
+    col = pow(clamp(col, 0.0, 1.0), vec3(1.0 / 2.2));
+
+    // Minimal crisp 18px authentic Minecraft center crosshair '+'
+    vec2 px = abs((vUv - 0.5) * uRes);
+    float burstPulse = (uTime >= 1.42 && uTime <= 1.98) ? (1.0 + 0.16 * sin((uTime - 1.42) * 28.0)) : 1.0;
+    float armLen = 9.0 * burstPulse;
+    float thick = 1.25;
+    bool inCross = (px.x < armLen && px.y < thick) || (px.y < armLen && px.x < thick);
+    bool inOutline = (px.x < armLen + 1.1 && px.y < thick + 1.0) || (px.y < armLen + 1.1 && px.x < thick + 1.0);
+    if (inCross) {
+      vec3 inv = mix(vec3(0.95), vec3(1.0) - col, 0.45);
+      col = mix(col, inv, 0.78);
+    } else if (inOutline) {
+      col = mix(col, vec3(0.05), 0.30);
+    }
+
+    fragColor = vec4(col, 1.0);
+  }`;
+
+  // ============================================================
+  // 5. COMPILE PROGRAMS & BUILD GEOMETRY / FRAMEBUFFERS
+  // ============================================================
+  let worldProg, debrisProg, particleProg, brightProg, blurProg, compProg;
+  try {
+    worldProg    = createProgram(FULLSCREEN_VS, WORLD_FS);
+    debrisProg   = createProgram(DEBRIS_VS, DEBRIS_FS);
+    particleProg = createProgram(PARTICLE_VS, PARTICLE_FS);
+    brightProg   = createProgram(FULLSCREEN_VS, BRIGHT_FS);
+    blurProg     = createProgram(FULLSCREEN_VS, BLUR_FS);
+    compProg     = createProgram(FULLSCREEN_VS, COMPOSITE_FS);
+  } catch (err) {
+    window.__shaderStatus = String(err.message || err);
+    console.error(err);
+    return;
+  }
+
+  // Empty VAO for fullscreen triangles
+  const emptyVAO = gl.createVertexArray();
+
+  // Unit Cube Mesh VAO for 96 instanced spinning mini-voxel debris cubes
+  const cubeVerts = new Float32Array([
+    // +Z
+    -0.5,-0.5, 0.5,  0, 0, 1,  0,0,   0.5,-0.5, 0.5,  0, 0, 1,  1,0,
+     0.5, 0.5, 0.5,  0, 0, 1,  1,1,  -0.5, 0.5, 0.5,  0, 0, 1,  0,1,
+    // -Z
+     0.5,-0.5,-0.5,  0, 0,-1,  0,0,  -0.5,-0.5,-0.5,  0, 0,-1,  1,0,
+    -0.5, 0.5,-0.5,  0, 0,-1,  1,1,   0.5, 0.5,-0.5,  0, 0,-1,  0,1,
+    // +X
+     0.5,-0.5, 0.5,  1, 0, 0,  0,0,   0.5,-0.5,-0.5,  1, 0, 0,  1,0,
+     0.5, 0.5,-0.5,  1, 0, 0,  1,1,   0.5, 0.5, 0.5,  1, 0, 0,  0,1,
+    // -X
+    -0.5,-0.5,-0.5, -1, 0, 0,  0,0,  -0.5,-0.5, 0.5, -1, 0, 0,  1,0,
+    -0.5, 0.5, 0.5, -1, 0, 0,  1,1,  -0.5, 0.5,-0.5, -1, 0, 0,  0,1,
+    // +Y
+    -0.5, 0.5, 0.5,  0, 1, 0,  0,0,   0.5, 0.5, 0.5,  0, 1, 0,  1,0,
+     0.5, 0.5,-0.5,  0, 1, 0,  1,1,  -0.5, 0.5,-0.5,  0, 1, 0,  0,1,
+    // -Y
+    -0.5,-0.5,-0.5,  0,-1, 0,  0,0,   0.5,-0.5,-0.5,  0,-1, 0,  1,0,
+     0.5,-0.5, 0.5,  0,-1, 0,  1,1,  -0.5,-0.5, 0.5,  0,-1, 0,  0,1
+  ]);
+  const cubeIdx = new Uint16Array([
+     0, 1, 2,  0, 2, 3,   4, 5, 6,  4, 6, 7,
+     8, 9,10,  8,10,11,  12,13,14, 12,14,15,
+    16,17,18, 16,18,19,  20,21,22, 20,22,23
+  ]);
+  const cubeVAO = gl.createVertexArray();
+  gl.bindVertexArray(cubeVAO);
+  const cubeVBO = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, cubeVBO);
+  gl.bufferData(gl.ARRAY_BUFFER, cubeVerts, gl.STATIC_DRAW);
+  const cubeIBO = gl.createBuffer();
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, cubeIBO);
+  gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, cubeIdx, gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(0);
+  gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 32, 0);
+  gl.enableVertexAttribArray(1);
+  gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 32, 12);
+  gl.enableVertexAttribArray(2);
+  gl.vertexAttribPointer(2, 2, gl.FLOAT, false, 32, 24);
+  gl.bindVertexArray(null);
+
+  // Quad VAO for 244 instanced particles (sparks, waterfall mist, smoke, embers, fireflies)
+  const quadVAO = gl.createVertexArray();
+  gl.bindVertexArray(quadVAO);
+  const quadVBO = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, quadVBO);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 1,-1, 1,1, -1,-1, 1,1, -1,1]), gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(0);
+  gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+  gl.bindVertexArray(null);
+
+  // HDR Scene + Bloom Framebuffers (with safe RGBA8 fallback)
+  const hasFloat = !!gl.getExtension('EXT_color_buffer_float');
+  let sceneFBO, sceneTex, sceneDepth;
+  let bloomFBOs = [], bloomTexs = [];
+  let BW = Math.max(1, W >> 1), BH = Math.max(1, H >> 1);
+
+  function createColorTex(w, h, useFloat) {
+    const tex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    if (useFloat) {
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, w, h, 0, gl.RGBA, gl.HALF_FLOAT, null);
+    } else {
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    }
+    return tex;
+  }
+
+  function initFBOs(useFloat) {
+    if (sceneFBO) gl.deleteFramebuffer(sceneFBO);
+    if (sceneTex) gl.deleteTexture(sceneTex);
+    if (sceneDepth) gl.deleteRenderbuffer(sceneDepth);
+    for (let i = 0; i < bloomFBOs.length; i++) {
+      gl.deleteFramebuffer(bloomFBOs[i]);
+      gl.deleteTexture(bloomTexs[i]);
+    }
+    bloomFBOs = [];
+    bloomTexs = [];
+
+    BW = Math.max(1, W >> 1);
+    BH = Math.max(1, H >> 1);
+
+    sceneFBO = gl.createFramebuffer();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, sceneFBO);
+    sceneTex = createColorTex(W, H, useFloat);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, sceneTex, 0);
+    sceneDepth = gl.createRenderbuffer();
+    gl.bindRenderbuffer(gl.RENDERBUFFER, sceneDepth);
+    gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT24, W, H);
+    gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, sceneDepth);
+    const status = gl.checkFramebufferStatus(gl.FRAMEBUFFER);
+
+    for (let i = 0; i < 2; i++) {
+      const fbo = gl.createFramebuffer();
+      gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+      const tex = createColorTex(BW, BH, useFloat);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+      bloomFBOs.push(fbo);
+      bloomTexs.push(tex);
+    }
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    return status === gl.FRAMEBUFFER_COMPLETE;
+  }
+
+  let useFloatFBO = hasFloat;
+  if (!initFBOs(useFloatFBO)) {
+    useFloatFBO = false;
+    initFBOs(false);
+  }
+
+  // Cache uniform locations
+  function getLocs(prog, names) {
+    const out = {};
+    for (const n of names) out[n] = gl.getUniformLocation(prog, n);
+    return out;
+  }
+
+  const uWorldLoc = getLocs(worldProg, [
+    'uWorld', 'uHeightMap', 'uTime', 'uRes', 'uCamPos', 'uCamRight', 'uCamUp', 'uCamFwd',
+    'uTanHalfFov', 'uAspect', 'uNear', 'uFar', 'uSunDir', 'uMoonDir',
+    'uSunset', 'uNight', 'uEmissive', 'uGolden'
+  ]);
+  const uDebrisLoc = getLocs(debrisProg, [
+    'uTime', 'uCamPos', 'uCamRight', 'uCamUp', 'uCamFwd',
+    'uTanHalfFov', 'uAspect', 'uNear', 'uFar', 'uSunDir'
+  ]);
+  const uPartLoc = getLocs(particleProg, [
+    'uTime', 'uEmissive', 'uNight', 'uPassMode', 'uCamPos', 'uCamRight', 'uCamUp', 'uCamFwd',
+    'uTanHalfFov', 'uAspect', 'uNear', 'uFar'
+  ]);
+  const uBrightLoc = getLocs(brightProg, ['uScene']);
+  const uBlurLoc = getLocs(blurProg, ['uTex', 'uStep']);
+  const uCompLoc = getLocs(compProg, ['uScene', 'uBloom', 'uRes', 'uTime', 'uNight']);
+
+  // ============================================================
+  // 6. DETERMINISTIC RENDER FUNCTION window.renderAt(t)
+  // ============================================================
+  const NEAR = 0.15;
+  const FAR = 320.0;
+  const TAN_HALF_FOV = Math.tan((56.0 * Math.PI / 180.0) * 0.5);
+
+  function renderAt(rawT) {
+    const t = Math.max(0.0, Math.min(DURATION, Number.isFinite(rawT) ? rawT : 0.0));
+    const aspect = W / Math.max(1, H);
+
+    // Camera basis
+    const cam = evalCamSpline(t);
+    const fwd = norm3([
+      cam.tgt[0] - cam.pos[0],
+      cam.tgt[1] - cam.pos[1],
+      cam.tgt[2] - cam.pos[2]
+    ]);
+    let right = norm3(cross3(fwd, [0.0, 1.0, 0.0]));
+    let up = cross3(right, fwd);
+    // Apply gentle cinematic banking roll
+    const cr = Math.cos(cam.roll), sr = Math.sin(cam.roll);
+    const rRoll = [right[0] * cr + up[0] * sr, right[1] * cr + up[1] * sr, right[2] * cr + up[2] * sr];
+    const uRoll = [-right[0] * sr + up[0] * cr, -right[1] * sr + up[1] * cr, -right[2] * sr + up[2] * cr];
+    right = rRoll;
+    up = uRoll;
+
+    // Day -> Golden Sunset (t=5.60s) -> Starry RTX Night (t=7.50s..13.0s)
+    const sunset = smoothstep(5.60, 7.75, t);
+    const night = smoothstep(6.75, 8.35, t);
+    const emissive = smoothstep(5.85, 7.60, t);
+    const golden = Math.sin(Math.min(1.0, Math.max(0.0, (t - 5.55) / 2.25)) * Math.PI);
+
+    // Sun sweeps smoothly down into the northern V-shaped mountain saddle starting at t=5.60s!
+    const dayElev = 0.62 - 0.09 * smoothstep(0.0, 5.60, t);
+    const sunElev = dayElev * (1.0 - sunset) + (-0.26) * sunset;
+    const sunAz = -0.24 + 0.19 * smoothstep(0.0, 7.5, t);
+    const sunDir = norm3([
+      Math.sin(sunAz) * Math.cos(sunElev),
+      Math.sin(sunElev),
+      -Math.cos(sunAz) * Math.cos(sunElev)
+    ]);
+
+    const moonElev = 0.34 + 0.14 * smoothstep(7.2, 13.0, t);
+    const moonAz = 0.28 - 0.10 * smoothstep(7.2, 13.0, t);
+    const moonDir = norm3([
+      Math.sin(moonAz) * Math.cos(moonElev),
+      Math.sin(moonElev),
+      -Math.cos(moonAz) * Math.cos(moonElev)
+    ]);
+
+    // ---- PASS 1: Raytraced Minecraft RTX Voxel World + Water + God-Rays ----
+    gl.bindFramebuffer(gl.FRAMEBUFFER, sceneFBO);
+    gl.viewport(0, 0, W, H);
+    gl.enable(gl.DEPTH_TEST);
+    gl.depthMask(true);
+    gl.depthFunc(gl.ALWAYS);
+    gl.disable(gl.BLEND);
+
+    gl.useProgram(worldProg);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_3D, worldTex);
+    gl.uniform1i(uWorldLoc.uWorld, 0);
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, heightTex);
+    gl.uniform1i(uWorldLoc.uHeightMap, 1);
+
+    gl.uniform1f(uWorldLoc.uTime, t);
+    gl.uniform2f(uWorldLoc.uRes, W, H);
+    gl.uniform3fv(uWorldLoc.uCamPos, cam.pos);
+    gl.uniform3fv(uWorldLoc.uCamRight, right);
+    gl.uniform3fv(uWorldLoc.uCamUp, up);
+    gl.uniform3fv(uWorldLoc.uCamFwd, fwd);
+    gl.uniform1f(uWorldLoc.uTanHalfFov, TAN_HALF_FOV);
+    gl.uniform1f(uWorldLoc.uAspect, aspect);
+    gl.uniform1f(uWorldLoc.uNear, NEAR);
+    gl.uniform1f(uWorldLoc.uFar, FAR);
+    gl.uniform3fv(uWorldLoc.uSunDir, sunDir);
+    gl.uniform3fv(uWorldLoc.uMoonDir, moonDir);
+    gl.uniform1f(uWorldLoc.uSunset, sunset);
+    gl.uniform1f(uWorldLoc.uNight, night);
+    gl.uniform1f(uWorldLoc.uEmissive, emissive);
+    gl.uniform1f(uWorldLoc.uGolden, golden);
+
+    gl.bindVertexArray(emptyVAO);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+    // ---- PASS 2A: 96 Instanced Spinning 3D Mini-Voxel Debris Cubes (t >= 1.90s) ----
+    if (t >= 1.90 && t <= 5.75) {
+      gl.depthFunc(gl.LESS);
+      gl.depthMask(true);
+      gl.disable(gl.BLEND);
+
+      gl.useProgram(debrisProg);
+      gl.uniform1f(uDebrisLoc.uTime, t);
+      gl.uniform3fv(uDebrisLoc.uCamPos, cam.pos);
+      gl.uniform3fv(uDebrisLoc.uCamRight, right);
+      gl.uniform3fv(uDebrisLoc.uCamUp, up);
+      gl.uniform3fv(uDebrisLoc.uCamFwd, fwd);
+      gl.uniform1f(uDebrisLoc.uTanHalfFov, TAN_HALF_FOV);
+      gl.uniform1f(uDebrisLoc.uAspect, aspect);
+      gl.uniform1f(uDebrisLoc.uNear, NEAR);
+      gl.uniform1f(uDebrisLoc.uFar, FAR);
+      gl.uniform3fv(uDebrisLoc.uSunDir, sunDir);
+
+      gl.bindVertexArray(cubeVAO);
+      gl.drawElementsInstanced(gl.TRIANGLES, 36, gl.UNSIGNED_SHORT, 0, 96);
+    }
+
+    // ---- PASS 2B: Sparks, Waterfall Mist, Chimney Smoke, Lava Embers & Fireflies ----
+    gl.depthFunc(gl.LESS);
+    gl.depthMask(false);
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+
+    gl.useProgram(particleProg);
+    gl.uniform1f(uPartLoc.uTime, t);
+    gl.uniform1f(uPartLoc.uEmissive, emissive);
+    gl.uniform1f(uPartLoc.uNight, night);
+    gl.uniform3fv(uPartLoc.uCamPos, cam.pos);
+    gl.uniform3fv(uPartLoc.uCamRight, right);
+    gl.uniform3fv(uPartLoc.uCamUp, up);
+    gl.uniform3fv(uPartLoc.uCamFwd, fwd);
+    gl.uniform1f(uPartLoc.uTanHalfFov, TAN_HALF_FOV);
+    gl.uniform1f(uPartLoc.uAspect, aspect);
+    gl.uniform1f(uPartLoc.uNear, NEAR);
+    gl.uniform1f(uPartLoc.uFar, FAR);
+
+    gl.bindVertexArray(quadVAO);
+    // 1) Alpha-blended waterfall mist & chimney smoke
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+    gl.uniform1i(uPartLoc.uPassMode, 0);
+    gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, 244);
+    // 2) Additive glowing sparks, lava embers & night fireflies
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE);
+    gl.uniform1i(uPartLoc.uPassMode, 1);
+    gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, 244);
+
+    // ---- PASS 3: Cinema Bloom (Bright-Pass + 2-Pass Separable Gaussian) ----
+    gl.disable(gl.DEPTH_TEST);
+    gl.disable(gl.BLEND);
+    gl.bindVertexArray(emptyVAO);
+
+    // Bright pass -> bloomFBOs[0]
+    gl.bindFramebuffer(gl.FRAMEBUFFER, bloomFBOs[0]);
+    gl.viewport(0, 0, BW, BH);
+    gl.useProgram(brightProg);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, sceneTex);
+    gl.uniform1i(uBrightLoc.uScene, 0);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+    // Blur H -> bloomFBOs[1]
+    gl.useProgram(blurProg);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, bloomFBOs[1]);
+    gl.bindTexture(gl.TEXTURE_2D, bloomTexs[0]);
+    gl.uniform1i(uBlurLoc.uTex, 0);
+    gl.uniform2f(uBlurLoc.uStep, 1.8 / BW, 0.0);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+    // Blur V -> bloomFBOs[0]
+    gl.bindFramebuffer(gl.FRAMEBUFFER, bloomFBOs[0]);
+    gl.bindTexture(gl.TEXTURE_2D, bloomTexs[1]);
+    gl.uniform2f(uBlurLoc.uStep, 0.0, 1.8 / BH);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+    // Wide Blur Pass 2 H -> bloomFBOs[1]
+    gl.bindFramebuffer(gl.FRAMEBUFFER, bloomFBOs[1]);
+    gl.bindTexture(gl.TEXTURE_2D, bloomTexs[0]);
+    gl.uniform2f(uBlurLoc.uStep, 3.6 / BW, 0.0);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+    // Wide Blur Pass 2 V -> bloomFBOs[0]
+    gl.bindFramebuffer(gl.FRAMEBUFFER, bloomFBOs[0]);
+    gl.bindTexture(gl.TEXTURE_2D, bloomTexs[1]);
+    gl.uniform2f(uBlurLoc.uStep, 0.0, 3.6 / BH);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+    // ---- PASS 4: Final Composite (ACES Filmic Tone Mapping + Crosshair -> Screen) ----
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.viewport(0, 0, W, H);
+    gl.useProgram(compProg);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, sceneTex);
+    gl.uniform1i(uCompLoc.uScene, 0);
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, bloomTexs[0]);
+    gl.uniform1i(uCompLoc.uBloom, 1);
+    gl.uniform2f(uCompLoc.uRes, W, H);
+    gl.uniform1f(uCompLoc.uTime, t);
+    gl.uniform1f(uCompLoc.uNight, night);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+  }
+
+  window.renderAt = renderAt;
+  window.__shaderStatus = 'ok';
+
+  // Render frame 0 immediately so initial screenshot is never blank
+  renderAt(0.0);
+
+  if (!MANUAL) {
+    window.addEventListener('resize', () => {
+      if (paramW > 0 || paramH > 0) return;
+      const ndpr = Math.min(window.devicePixelRatio || 1, 2);
+      W = Math.max(1, Math.floor(window.innerWidth * ndpr));
+      H = Math.max(1, Math.floor(window.innerHeight * ndpr));
+      canvas.width = W;
+      canvas.height = H;
+      initFBOs(useFloatFBO);
+    });
+
+    let startMs = performance.now();
+    function loop(now) {
+      const elapsed = ((now - startMs) * 0.001) % DURATION;
+      renderAt(elapsed);
+      requestAnimationFrame(loop);
+    }
+    requestAnimationFrame(loop);
+  }
+})();
+</script>
+</body>
+</html>

@@ -348,6 +348,80 @@
     </div>
   </header>
 
+  <!-- EPISODE 005 -->
+  <section class="card" id="ep005" data-episode>
+    <div class="ep-head">
+      <div class="ep-title">Episode 005 &mdash; 1 Prompt Minecraft RTX (Blind Test)</div>
+      <div class="ep-meta">ChatGPT (GPT-6.3 Astra) vs Gemini (Gemini Neon) &middot; 13.0s Real-Time WebGL2</div>
+    </div>
+
+    <div class="controls">
+      <button class="btn btn-primary" data-play type="button">Pause</button>
+      <button class="btn" data-replay type="button">Replay 0:00</button>
+      <button class="btn" data-jump="1.9" type="button">Jump to Block Shatter (1.9s)</button>
+      <div class="scrubber-wrap">
+        <input data-scrubber type="range" min="0" max="13" step="0.05" value="0" aria-label="Episode 005 timeline">
+        <span class="timer" data-timer>00:00.0 / 00:13.0</span>
+      </div>
+    </div>
+
+    <div class="grid">
+      <div class="scene-box">
+        <div class="scene-top">
+          <div class="model-tag"><span class="dot dot-cyan" style="background:#19c37d;box-shadow:0 0 10px #19c37d;"></span>MODEL A (TOP) &middot; ChatGPT (GPT-6.3 Astra)</div>
+          <span class="status" data-status>Loading shader&hellip;</span>
+        </div>
+        <div class="frame-wrap">
+          <iframe data-scene src="episodes/005-minecraft-rtx/chatgpt-gpt63-astra.html?manual=1&amp;ui=0" title="ChatGPT GPT-6.3 Astra Minecraft RTX WebGL2" loading="eager"></iframe>
+        </div>
+        <div class="scene-actions">
+          <a class="btn btn-primary" href="episodes/005-minecraft-rtx/chatgpt-gpt63-astra.html" target="_blank" rel="noopener">Open Fullscreen &#8599;</a>
+          <a class="btn" href="https://github.com/RedOdin/codeonlyai/blob/main/episodes/005-minecraft-rtx/chatgpt-gpt63-astra.html" target="_blank" rel="noopener">View Source &lt;/&gt;</a>
+        </div>
+      </div>
+
+      <div class="scene-box">
+        <div class="scene-top">
+          <div class="model-tag"><span class="dot dot-cyan"></span>MODEL B (BOTTOM) &middot; Gemini (Gemini Neon)</div>
+          <span class="status" data-status>Loading shader&hellip;</span>
+        </div>
+        <div class="frame-wrap">
+          <iframe data-scene src="episodes/005-minecraft-rtx/gemini-neon.html?manual=1&amp;ui=0" title="Gemini Neon Minecraft RTX WebGL2" loading="eager"></iframe>
+        </div>
+        <div class="scene-actions">
+          <a class="btn btn-primary" href="episodes/005-minecraft-rtx/gemini-neon.html" target="_blank" rel="noopener">Open Fullscreen &#8599;</a>
+          <a class="btn" href="https://github.com/RedOdin/codeonlyai/blob/main/episodes/005-minecraft-rtx/gemini-neon.html" target="_blank" rel="noopener">View Source &lt;/&gt;</a>
+        </div>
+      </div>
+    </div>
+
+    <div class="prompt-section">
+      <div class="prompt-head">
+        <h3>Exact 1-Shot Prompt (Episode 005 &mdash; 0 follow-ups, 0 textures, 0 Three.js)</h3>
+        <button class="btn btn-primary" data-copy="prompt005" type="button">Copy Exact Prompt</button>
+      </div>
+      <pre id="prompt005">Create a single, completely self-contained HTML file rendering a jaw-dropping, cinema-grade 13.0-second real-time 3D WebGL2 / GLSL animation titled "Minecraft RTX in Pure Code" — 100% pure procedural code only.
+
+Strict Constraints:
+- ONE single self-contained .html file using pure WebGL2 / GLSL (no Three.js, no CDNs, no external textures/images, no AI video generators).
+- Target viewport: 1080x960 full-bleed landscape frame (?w=&lt;width&gt;&amp;h=&lt;height&gt;, DPR=1 when manual=1).
+- ZERO in-scene titles, brand names, watermarks, timers, or HUD boxes (subtle 18px crosshair '+' welcome).
+- WebGL2 context with { antialias: true, preserveDrawingBuffer: true, alpha: false }.
+
+Anti-Roblox Visual Quality Bar:
+- Authentic 16x16 procedural pixel textures (grass top + dirt sides with green fringe, mossy stone/cobblestone, oak bark + leaves, wooden cabin planks + glowing windows, lava, torches).
+- Voxel Ambient Occlusion + crisp directional sun shadows + real-time RTX reflective Fresnel water (river, lake, cliffside waterfall).
+
+13.0-Second Choreography:
+1. t = 0.0s–1.9s: Instant bright daylight Minecraft valley (cascading waterfall, oak forest, cubic clouds, glistening river, lakeside cabin).
+2. t = 1.90s: Active gameplay drop — foreground voxel blocks shatter into dozens of spinning 3D mini-voxel debris particles with sparks, followed by a panoramic flyover.
+3. t = 5.6s–10.2s: Dramatic Golden Sunset -&gt; Starry Indigo Night transformation — warm orange torches, glowing cabin windows, and molten lava waterfall ignite with real reflections across the dark RTX water.
+4. t = 10.2s–13.0s: Heroic panoramic orbit (bright, high-contrast, zero fade to black).
+
+Mandatory Contract: deterministic window.renderAt(t) (0.0 &lt;= t &lt;= 13.0), window.__shaderStatus = 'ok', autoplay smoothly via requestAnimationFrame when manual is not set.</pre>
+    </div>
+  </section>
+
   <!-- EPISODE 004 -->
   <section class="card" id="ep004" data-episode>
     <div class="ep-head">
@@ -372,7 +446,7 @@
           <span class="status" data-status>Loading shader&hellip;</span>
         </div>
         <div class="frame-wrap">
-          <iframe data-scene src="episodes/004-earth-evolution/gemini-neon.html?manual=1&amp;ui=0" title="Gemini Neon Evolution of Earth WebGL2" loading="eager"></iframe>
+          <iframe data-scene src="episodes/004-earth-evolution/gemini-neon.html?manual=1&amp;ui=0" title="Gemini Neon Evolution of Earth WebGL2" loading="lazy"></iframe>
         </div>
         <div class="scene-actions">
           <a class="btn btn-primary" href="episodes/004-earth-evolution/gemini-neon.html" target="_blank" rel="noopener">Open Fullscreen &#8599;</a>
@@ -386,7 +460,7 @@
           <span class="status" data-status>Loading shader&hellip;</span>
         </div>
         <div class="frame-wrap">
-          <iframe data-scene src="episodes/004-earth-evolution/gemini-helium.html?manual=1&amp;ui=0" title="Gemini Helium Evolution of Earth WebGL2" loading="eager"></iframe>
+          <iframe data-scene src="episodes/004-earth-evolution/gemini-helium.html?manual=1&amp;ui=0" title="Gemini Helium Evolution of Earth WebGL2" loading="lazy"></iframe>
         </div>
         <div class="scene-actions">
           <a class="btn btn-primary" href="episodes/004-earth-evolution/gemini-helium.html" target="_blank" rel="noopener">Open Fullscreen &#8599;</a>
@@ -622,10 +696,8 @@ Technical contract: expose window.renderAt(t) (t in seconds, 0..12) for determin
 
 <script>
 (() => {
-  const DURATION = 12.0;
-
-  function formatTime(sec) {
-    return `00:${sec.toFixed(1).padStart(4, '0')} / 00:${DURATION.toFixed(1).padStart(4, '0')}`;
+  function formatTime(sec, dur) {
+    return `00:${sec.toFixed(1).padStart(4, '0')} / 00:${dur.toFixed(1).padStart(4, '0')}`;
   }
 
   document.querySelectorAll('[data-copy]').forEach((btn) => {
@@ -662,6 +734,7 @@ Technical contract: expose window.renderAt(t) (t in seconds, 0..12) for determin
       status: box.querySelector('[data-status]'),
     }));
 
+    const dur = parseFloat(scrubber.max) || 12.0;
     const state = { playing: true, simTime: 0, lastNow: performance.now() };
 
     function renderBox(box, t) {
@@ -679,10 +752,10 @@ Technical contract: expose window.renderAt(t) (t in seconds, 0..12) for determin
     }
 
     function renderAll(t) {
-      const clamped = ((t % DURATION) + DURATION) % DURATION;
+      const clamped = ((t % dur) + dur) % dur;
       state.simTime = clamped;
       scrubber.value = clamped.toFixed(2);
-      timerLabel.textContent = formatTime(clamped);
+      timerLabel.textContent = formatTime(clamped, dur);
       boxes.forEach((b) => renderBox(b, clamped));
     }
 
