@@ -1,0 +1,1074 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>10,000 TNT Mega-Colossus — Gemini</title>
+<style>
+  html, body { margin: 0; padding: 0; width: 100vw; height: 100vh; overflow: hidden; background: #090b16; }
+  canvas { display: block; width: 100vw; height: 100vh; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+(() => {
+  'use strict';
+
+  const DURATION = 10.0;
+  const params = new URLSearchParams(location.search);
+  const MANUAL = params.get('manual') === '1';
+  const W = Math.max(2, parseInt(params.get('w') || String(window.innerWidth || 1080), 10));
+  const H = Math.max(2, parseInt(params.get('h') || String(window.innerHeight || 960), 10));
+
+  const canvas = document.getElementById('c');
+  canvas.width = W;
+  canvas.height = H;
+
+  const gl = canvas.getContext('webgl2', { antialias: true, preserveDrawingBuffer: true, alpha: false, depth: true });
+  if (!gl) {
+    window.__shaderStatus = 'WebGL2 unavailable';
+    return;
+  }
+
+  function mulberry32(a) {
+    return () => {
+      let t = a += 0x6D2B79F5;
+      t = Math.imul(t ^ (t >>> 15), t | 1);
+      t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+  const rng = mulberry32(0x10000747);
+
+  // Tile IDs in 8x4 atlas (128x64, crisp 16x16 pixel art!)
+  const T = {
+    TNT_SIDE: 0, TNT_TOP: 1, TNT_BOT: 2, STONE_BRICK: 3,
+    GRASS_TOP: 4, GRASS_SIDE: 5, DIRT: 6, COBBLE: 7,
+    WATER: 8, LAVA: 9, OBSIDIAN: 10, BEDROCK: 11,
+    OAK_LOG: 12, OAK_PLANKS: 13, LEAVES: 14, PINE: 15,
+    WINDOW_GLOW: 16, ROOF_TILE: 17, GLOWSTONE: 18, ASH: 19,
+    MAGMA: 20, FIRE_HOT: 21, FIRE_ORANGE: 22, SMOKE_DARK: 23,
+    SMOKE_LIT: 24, DEBRIS_TNT: 25, DEBRIS_STONE: 26, REDSTONE_ON: 27,
+    MOUNTAIN: 28, SNOW: 29
+  };
+
+  function makeAtlas() {
+    const ac = document.createElement('canvas');
+    ac.width = 128; ac.height = 64;
+    const g = ac.getContext('2d');
+    const r = mulberry32(773311);
+    const cl = (v, a, b) => Math.max(a, Math.min(b, v));
+    const rgb = (R, G, B) => `rgb(${cl(R|0,0,255)},${cl(G|0,0,255)},${cl(B|0,0,255)})`;
+    const tile = (id, fn) => {
+      const tx = (id % 8) * 16, ty = Math.floor(id / 8) * 16;
+      fn((x, y, col) => { g.fillStyle = col; g.fillRect(tx + x, ty + y, 1, 1); });
+    };
+
+    tile(T.TNT_SIDE, (px) => {
+      for (let y=0;y<16;y++) for (let x=0;x<16;x++) {
+        if (y>=5 && y<=10) {
+          const v = 232 + (r()*18-9);
+          px(x,y,rgb(v, v-3, v-8));
+        } else {
+          const seam = (x%4===0) ? -28 : (x%4===3 ? 12 : 0);
+          const shade = (y===0||y===4||y===11||y===15) ? -22 : 0;
+          const n = r()*20-10;
+          px(x,y,rgb(216+seam+shade+n, 38+n*0.35, 28+n*0.3));
+        }
+      }
+      const txt = ['### #  # ###', ' #  ## #  # ', ' #  # ##  # ', ' #  #  #  # '];
+      for (let row=0;row<4;row++) for (let col=0;col<12;col++) {
+        if (txt[row][col]==='#') px(2+col, 6+row, '#120f14');
+      }
+    });
+    tile(T.TNT_TOP, (px) => {
+      for (let y=0;y<16;y++) for (let x=0;x<16;x++) {
+        const edge = x===0||y===0||x===15||y===15;
+        const n = r()*18-9;
+        if (edge) px(x,y,rgb(150+n, 28, 22));
+        else if (x>=4&&x<=11&&y>=4&&y<=11) {
+          const d = Math.hypot(x-7.5, y-7.5);
+          px(x,y, d<1.8 ? rgb(255,228,125) : rgb(42+n,38+n,40+n));
+        } else {
+          px(x,y, ((x>>1)+(y>>1))%2===0 ? rgb(216+n,46,34) : rgb(176+n,30,22));
+        }
+      }
+    });
+    tile(T.TNT_BOT, (px) => {
+      for (let y=0;y<16;y++) for (let x=0;x<16;x++) px(x,y,rgb(150+r()*18, 26+r()*8, 22));
+    });
+    tile(T.STONE_BRICK, (px) => {
+      for (let y=0;y<16;y++) for (let x=0;x<16;x++) {
+        const mortar = (y%8===0) || ((y<8?x:x+8)%16===0);
+        const hi = (y%8===1) || ((y<8?x:x+8)%16===1);
+        const b = (mortar ? 52 : (hi ? 124 : 92)) + (r()*16-8);
+        px(x,y,rgb(b, b+2, b+10));
+      }
+    });
+    tile(T.GRASS_TOP, (px) => {
+      for (let y=0;y<16;y++) for (let x=0;x<16;x++) {
+        const n = r()*30-15;
+        px(x,y,rgb(58+n*0.5, 136+n, 42+n*0.4));
+      }
+    });
+    tile(T.GRASS_SIDE, (px) => {
+      for (let y=0;y<16;y++) for (let x=0;x<16;x++) {
+        const fr = 2 + ((x*5+3)%3);
+        const n = r()*22-11;
+        px(x,y, y<fr ? rgb(58+n*0.4, 132+n, 40+n*0.4) : rgb(112+n, 76+n*0.7, 48+n*0.5));
+      }
+    });
+    tile(T.DIRT, (px) => {
+      for (let y=0;y<16;y++) for (let x=0;x<16;x++) {
+        const n = r()*24-12;
+        px(x,y,rgb(110+n, 74+n*0.7, 46+n*0.5));
+      }
+    });
+    tile(T.COBBLE, (px) => {
+      for (let y=0;y<16;y++) for (let x=0;x<16;x++) {
+        const c = ((x>>2)*31+(y>>2)*17)%5;
+        const e = (x%4===0&&y%2===0)||y%4===0;
+        const b = (e?48:70+c*10)+(r()*16-8);
+        px(x,y,rgb(b,b+2,b+8));
+      }
+    });
+    tile(T.WATER, (px) => {
+      for (let y=0;y<16;y++) for (let x=0;x<16;x++) {
+        const w = Math.sin(x*0.55+y*0.35)*16+Math.cos(y*0.75-x*0.25)*12;
+        px(x,y,rgb(24+w*0.35, 114+w*0.9, 214+w*0.7));
+      }
+    });
+    tile(T.LAVA, (px) => {
+      for (let y=0;y<16;y++) for (let x=0;x<16;x++) {
+        const v = Math.sin(x*0.42+y*0.25)*0.45+Math.cos(y*0.45-x*0.28)*0.45+(r()*0.2-0.1);
+        if (v>0.52) px(x,y,rgb(255,232,108));
+        else if (v>0.06) px(x,y,rgb(252,126,20));
+        else px(x,y,rgb(184,40,10));
+      }
+    });
+    tile(T.OBSIDIAN, (px) => {
+      for (let y=0;y<16;y++) for (let x=0;x<16;x++) {
+        const v = r();
+        px(x,y, v>0.9 ? rgb(88,48,142) : rgb(18+v*20, 14+v*16, 30+v*24));
+      }
+    });
+    tile(T.BEDROCK, (px) => {
+      for (let y=0;y<16;y++) for (let x=0;x<16;x++) {
+        const v = 18 + Math.floor(r()*4)*18;
+        px(x,y,rgb(v, v, v+4));
+      }
+    });
+    tile(T.OAK_LOG, (px) => {
+      for (let y=0;y<16;y++) for (let x=0;x<16;x++) {
+        const s = x%3===0 ? -16 : 6;
+        px(x,y,rgb(102+s+r()*10, 68+s*0.6, 38));
+      }
+    });
+    tile(T.OAK_PLANKS, (px) => {
+      for (let y=0;y<16;y++) for (let x=0;x<16;x++) {
+        const s = y%4===0 ? -24 : 0;
+        const n = r()*14-7;
+        px(x,y,rgb(156+s+n, 114+s*0.7+n*0.7, 66+s*0.5));
+      }
+    });
+    tile(T.LEAVES, (px) => {
+      for (let y=0;y<16;y++) for (let x=0;x<16;x++) {
+        const v = r();
+        px(x,y, v>0.68 ? rgb(58,142,42) : (v>0.25 ? rgb(34,98,26) : rgb(20,62,16)));
+      }
+    });
+    tile(T.PINE, (px) => {
+      for (let y=0;y<16;y++) for (let x=0;x<16;x++) {
+        const v = r();
+        px(x,y, v>0.68 ? rgb(34,94,58) : (v>0.25 ? rgb(20,68,42) : rgb(12,44,28)));
+      }
+    });
+    tile(T.WINDOW_GLOW, (px) => {
+      for (let y=0;y<16;y++) for (let x=0;x<16;x++) {
+        const frame = x===0||y===0||x===15||y===15||x===7||x===8||y===7||y===8;
+        px(x,y, frame ? rgb(68,44,28) : rgb(255, 206+r()*30, 88+r()*25));
+      }
+    });
+    tile(T.ROOF_TILE, (px) => {
+      for (let y=0;y<16;y++) for (let x=0;x<16;x++) {
+        const s = y%4===0 ? -22 : 6;
+        px(x,y,rgb(112+s+r()*12, 54+s*0.5, 42+s*0.4));
+      }
+    });
+    tile(T.GLOWSTONE, (px) => {
+      for (let y=0;y<16;y++) for (let x=0;x<16;x++) {
+        const v = r();
+        px(x,y, v>0.55 ? rgb(255,228,120) : (v>0.2 ? rgb(232,164,52) : rgb(156,96,24)));
+      }
+    });
+    tile(T.ASH, (px) => {
+      for (let y=0;y<16;y++) for (let x=0;x<16;x++) {
+        const v = r();
+        px(x,y, v>0.89 ? rgb(212,78,22) : rgb(34+v*24, 30+v*20, 34+v*22));
+      }
+    });
+    tile(T.MAGMA, (px) => {
+      for (let y=0;y<16;y++) for (let x=0;x<16;x++) {
+        const c = (Math.sin(x*0.75)*Math.sin(y*0.75) > 0.25);
+        px(x,y, c ? rgb(255,134,24) : rgb(52,20,18));
+      }
+    });
+    tile(T.FIRE_HOT, (px) => {
+      for (let y=0;y<16;y++) for (let x=0;x<16;x++) {
+        px(x,y, r()>0.45 ? rgb(255,244,158) : rgb(255,168,42));
+      }
+    });
+    tile(T.FIRE_ORANGE, (px) => {
+      for (let y=0;y<16;y++) for (let x=0;x<16;x++) {
+        px(x,y, r()>0.5 ? rgb(255,138,24) : rgb(224,62,14));
+      }
+    });
+    tile(T.SMOKE_DARK, (px) => {
+      for (let y=0;y<16;y++) for (let x=0;x<16;x++) {
+        const v = 34 + r()*26;
+        px(x,y,rgb(v, v-2, v+4));
+      }
+    });
+    tile(T.SMOKE_LIT, (px) => {
+      for (let y=0;y<16;y++) for (let x=0;x<16;x++) {
+        const v = r();
+        px(x,y, v>0.5 ? rgb(146,84,54) : rgb(92,56,48));
+      }
+    });
+    tile(T.DEBRIS_TNT, (px) => {
+      for (let y=0;y<16;y++) for (let x=0;x<16;x++) {
+        px(x,y, (y>5&&y<10) ? rgb(238,232,222) : rgb(216+r()*20-10, 42, 30));
+      }
+    });
+    tile(T.DEBRIS_STONE, (px) => {
+      for (let y=0;y<16;y++) for (let x=0;x<16;x++) {
+        const v = 80+r()*36;
+        px(x,y,rgb(v,v+2,v+6));
+      }
+    });
+    tile(T.REDSTONE_ON, (px) => {
+      for (let y=0;y<16;y++) for (let x=0;x<16;x++) {
+        px(x,y, r()>0.35 ? rgb(255,48,38) : rgb(188,18,16));
+      }
+    });
+    tile(T.MOUNTAIN, (px) => {
+      for (let y=0;y<16;y++) for (let x=0;x<16;x++) {
+        const b = 64 + (r()*22-11);
+        px(x,y,rgb(b, b+4, b+14));
+      }
+    });
+    tile(T.SNOW, (px) => {
+      for (let y=0;y<16;y++) for (let x=0;x<16;x++) {
+        const b = 210 + (r()*26-13);
+        px(x,y,rgb(b-8, b, b+18));
+      }
+    });
+
+    const tex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, ac);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    return tex;
+  }
+
+  // Shaders
+  const SKY_VS = `#version 300 es
+  out vec2 vUv;
+  void main() {
+    vec2 p = vec2((gl_VertexID == 1) ? 3.0 : -1.0, (gl_VertexID == 2) ? 3.0 : -1.0);
+    vUv = p * 0.5 + 0.5;
+    gl_Position = vec4(p, 0.9999, 1.0);
+  }`;
+
+  const SKY_FS = `#version 300 es
+  precision highp float;
+  in vec2 vUv;
+  uniform float uTime;
+  uniform float uFlash;
+  uniform vec3 uCamDir, uCamRight, uCamUp;
+  uniform float uAspect;
+  out vec4 fragColor;
+
+  float hash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+
+  void main() {
+    vec2 ndc = vUv * 2.0 - 1.0;
+    vec3 rd = normalize(uCamDir + uCamRight * ndc.x * uAspect * 0.68 + uCamUp * ndc.y * 0.68);
+    float h = clamp(rd.y, -0.2, 1.0);
+
+    vec3 zenith = vec3(0.03, 0.05, 0.14);
+    vec3 mid = vec3(0.11, 0.13, 0.30);
+    vec3 horizon = vec3(0.62, 0.26, 0.16);
+    vec3 col = mix(horizon, mid, smoothstep(-0.02, 0.24, h));
+    col = mix(col, zenith, smoothstep(0.18, 0.68, h));
+
+    // Dramatic sunset glow on far left ridge
+    vec3 sunDir = normalize(vec3(-0.78, 0.12, -0.60));
+    float sd = max(dot(rd, sunDir), 0.0);
+    col += vec3(1.0, 0.44, 0.14) * pow(sd, 9.0) * 0.52;
+    col += vec3(1.0, 0.85, 0.52) * smoothstep(0.9965, 0.9988, sd) * 0.95;
+
+    // Stars
+    if (rd.y > 0.08) {
+      vec2 sp = floor(vec2(atan(rd.z, rd.x) * 70.0, rd.y * 130.0));
+      float st = hash(sp);
+      if (st > 0.9935) {
+        float tw = 0.6 + 0.4 * sin(uTime * 3.0 + st * 90.0);
+        col += vec3(0.85, 0.92, 1.0) * tw * smoothstep(0.08, 0.32, rd.y) * 0.85;
+      }
+    }
+    col += vec3(1.0, 0.48, 0.14) * uFlash * 0.58 * (1.0 - smoothstep(0.0, 0.85, h));
+    col = col / (1.0 + col * 0.15);
+    fragColor = vec4(col, 1.0);
+  }`;
+
+  const VOX_VS = `#version 300 es
+  layout(location=0) in vec3 aPos;
+  layout(location=1) in vec3 aNorm;
+  layout(location=2) in vec2 aUv;
+  layout(location=3) in float aAo;
+  layout(location=4) in float aEm;
+  uniform mat4 uVP;
+  out vec3 vPos, vNorm;
+  out vec2 vUv;
+  out float vAo, vEm;
+  void main() {
+    vPos = aPos; vNorm = aNorm; vUv = aUv; vAo = aAo; vEm = aEm;
+    gl_Position = uVP * vec4(aPos, 1.0);
+  }`;
+
+  const VOX_FS = `#version 300 es
+  precision highp float;
+  in vec3 vPos, vNorm;
+  in vec2 vUv;
+  in float vAo, vEm;
+  uniform sampler2D uAtlas;
+  uniform float uTime, uBlastInt, uIsWater;
+  uniform vec3 uBlastPos, uCamPos;
+  out vec4 fragColor;
+
+  void main() {
+    vec2 uv = vUv;
+    if (uIsWater > 0.5) uv += vec2(sin(uTime * 1.6) * 0.006, cos(uTime * 1.3) * 0.006);
+    vec3 albedo = texture(uAtlas, uv).rgb;
+
+    vec3 sunDir = normalize(vec3(-0.62, 0.52, 0.58));
+    vec3 rimDir = normalize(vec3(0.65, 0.40, -0.64));
+    float diff = max(dot(vNorm, sunDir), 0.0);
+    float rim = max(dot(vNorm, rimDir), 0.0);
+
+    vec3 amb = vec3(0.24, 0.27, 0.42);
+    vec3 sunC = vec3(1.18, 0.72, 0.46) * diff;
+    vec3 rimC = vec3(0.28, 0.42, 0.78) * rim * 0.72;
+
+    vec3 toB = uBlastPos - vPos;
+    float dB = length(toB) + 1.0;
+    float bDiff = max(dot(vNorm, toB / dB), 0.0) * 0.75 + 0.25;
+    vec3 blastL = vec3(1.0, 0.46, 0.12) * uBlastInt * bDiff / (1.0 + dB * dB * 0.0045);
+
+    vec3 col = albedo * ((amb + sunC + rimC) * vAo + blastL);
+    if (vEm > 0.05) {
+      float pulse = 0.90 + 0.14 * sin(uTime * 6.0 + vPos.x * 0.8 + vPos.z * 0.8);
+      col = mix(col, albedo * 1.40 * pulse, clamp(vEm, 0.0, 1.0));
+    }
+    if (uIsWater > 0.5) {
+      vec3 V = normalize(uCamPos - vPos);
+      vec3 wn = normalize(vec3(sin(vPos.x*1.8+uTime*3.4)*0.07, 1.0, cos(vPos.z*1.8+uTime*2.8)*0.07));
+      float fres = pow(1.0 - max(dot(V, wn), 0.0), 2.8);
+      vec3 refl = vec3(0.14, 0.22, 0.48) + vec3(1.0, 0.46, 0.16) * (0.28 + uBlastInt * 0.22);
+      float spec = pow(max(dot(reflect(-V, wn), normalize(vec3(-0.6, 0.35, -0.7))), 0.0), 24.0);
+      col = mix(col * 0.82, refl, fres * 0.62) + vec3(1.0, 0.78, 0.48) * spec * 0.75;
+    }
+    // Very distant mountain haze only — ZERO milky fog!
+    float dCam = length(uCamPos - vPos);
+    col = mix(col, vec3(0.14, 0.11, 0.22), smoothstep(68.0, 148.0, dCam) * 0.50);
+    col = col / (1.0 + col * 0.18);
+    fragColor = vec4(clamp(col, 0.0, 1.0), 1.0);
+  }`;
+
+  const INST_VS = `#version 300 es
+  layout(location=0) in vec3 aPos;
+  layout(location=1) in vec3 aNorm;
+  layout(location=2) in vec2 aUv;
+  layout(location=3) in vec4 iPosScale; // xyz, scale
+  layout(location=4) in vec4 iRot;      // rx, ry, rz, tile (0=TNT auto)
+  layout(location=5) in vec4 iParams;   // flash, em, extra, alpha
+  uniform mat4 uVP;
+  out vec3 vPos, vNorm;
+  out vec2 vUv;
+  out float vFlash, vEm, vAlpha;
+
+  mat3 rotXYZ(vec3 e) {
+    float cx=cos(e.x), sx=sin(e.x), cy=cos(e.y), sy=sin(e.y), cz=cos(e.z), sz=sin(e.z);
+    return mat3(cz,-sz,0,sz,cz,0,0,0,1) * mat3(cy,0,sy,0,1,0,-sy,0,cy) * mat3(1,0,0,0,cx,-sx,0,sx,cx);
+  }
+  void main() {
+    mat3 R = rotXYZ(iRot.xyz);
+    vec3 wp = iPosScale.xyz + R * (aPos * iPosScale.w);
+    vPos = wp; vNorm = normalize(R * aNorm);
+    float tid = iRot.w;
+    if (tid < 0.5) tid = aNorm.y > 0.5 ? 1.0 : (aNorm.y < -0.5 ? 2.0 : 0.0);
+    float tx = mod(tid, 8.0), ty = floor(tid / 8.0);
+    vec2 pad = aUv * 0.96 + 0.02;
+    vUv = vec2((tx + pad.x) / 8.0, (ty + pad.y) / 4.0);
+    vFlash = iParams.x; vEm = iParams.y; vAlpha = iParams.w;
+    gl_Position = uVP * vec4(wp, 1.0);
+  }`;
+
+  const INST_FS = `#version 300 es
+  precision highp float;
+  in vec3 vPos, vNorm;
+  in vec2 vUv;
+  in float vFlash, vEm, vAlpha;
+  uniform sampler2D uAtlas;
+  uniform vec3 uBlastPos;
+  uniform float uBlastInt;
+  out vec4 fragColor;
+  void main() {
+    if (vAlpha <= 0.01) discard;
+    vec3 albedo = mix(texture(uAtlas, vUv).rgb, vec3(1.0, 0.96, 0.88), clamp(vFlash, 0.0, 1.0));
+    float diff = max(dot(vNorm, normalize(vec3(-0.6, 0.55, 0.55))), 0.0);
+    float fs = abs(vNorm.y) > 0.5 ? (vNorm.y > 0.0 ? 1.0 : 0.60) : 0.84;
+    vec3 toB = uBlastPos - vPos;
+    float dB = length(toB) + 1.0;
+    vec3 bl = vec3(1.0, 0.48, 0.14) * uBlastInt / (1.0 + dB * dB * 0.006);
+    vec3 col = albedo * (vec3(0.28, 0.30, 0.44) + vec3(1.12, 0.72, 0.46) * diff + bl) * fs;
+    col = mix(col, albedo * 1.48, clamp(vEm, 0.0, 1.0));
+    col = col / (1.0 + col * 0.16);
+    fragColor = vec4(clamp(col, 0.0, 1.0), vAlpha);
+  }`;
+
+  // Glowing shockwave dome / ring shader
+  const DOME_VS = `#version 300 es
+  layout(location=0) in vec2 aQ;
+  uniform mat4 uVP;
+  uniform vec3 uCenter;
+  uniform float uRadius;
+  out vec2 vQ;
+  void main() {
+    vQ = aQ;
+    vec3 wp = uCenter + vec3(aQ.x * uRadius, 0.25, aQ.y * uRadius);
+    gl_Position = uVP * vec4(wp, 1.0);
+  }`;
+  const DOME_FS = `#version 300 es
+  precision highp float;
+  in vec2 vQ;
+  uniform float uAlpha;
+  out vec4 fragColor;
+  void main() {
+    float r = length(vQ);
+    float ring = smoothstep(0.65, 0.88, r) * (1.0 - smoothstep(0.88, 1.0, r));
+    vec3 col = mix(vec3(1.0, 0.42, 0.10), vec3(1.0, 0.90, 0.58), ring) * ring * uAlpha * 2.4;
+    fragColor = vec4(col, ring * uAlpha);
+  }`;
+
+  function compile(type, src) {
+    const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s) || 'Compile err');
+    return s;
+  }
+  function makeProg(vs, fs) {
+    const p = gl.createProgram();
+    gl.attachShader(p, compile(gl.VERTEX_SHADER, vs));
+    gl.attachShader(p, compile(gl.FRAGMENT_SHADER, fs));
+    gl.linkProgram(p);
+    if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p) || 'Link err');
+    return p;
+  }
+
+  let skyProg, voxProg, instProg, domeProg, atlasTex;
+  try {
+    skyProg = makeProg(SKY_VS, SKY_FS);
+    voxProg = makeProg(VOX_VS, VOX_FS);
+    instProg = makeProg(INST_VS, INST_FS);
+    domeProg = makeProg(DOME_VS, DOME_FS);
+    atlasTex = makeAtlas();
+  } catch (e) {
+    window.__shaderStatus = 'Compile error: ' + e.message;
+    return;
+  }
+
+  // Instanced unit cube buffers (max 5600 instances for COLOSSAL scale!)
+  const MAX_INST = 5600;
+  const faces = [
+    { n:[1,0,0],  p:[[0.5,-0.5,0.5],[0.5,-0.5,-0.5],[0.5,0.5,-0.5],[0.5,0.5,0.5]] },
+    { n:[-1,0,0], p:[[-0.5,-0.5,-0.5],[-0.5,-0.5,0.5],[-0.5,0.5,0.5],[-0.5,0.5,-0.5]] },
+    { n:[0,1,0],  p:[[-0.5,0.5,0.5],[0.5,0.5,0.5],[0.5,0.5,-0.5],[-0.5,0.5,-0.5]] },
+    { n:[0,-1,0], p:[[-0.5,-0.5,-0.5],[0.5,-0.5,-0.5],[0.5,-0.5,0.5],[-0.5,-0.5,0.5]] },
+    { n:[0,0,1],  p:[[-0.5,-0.5,0.5],[0.5,-0.5,0.5],[0.5,0.5,0.5],[-0.5,0.5,0.5]] },
+    { n:[0,0,-1], p:[[0.5,-0.5,-0.5],[-0.5,-0.5,-0.5],[-0.5,0.5,-0.5],[0.5,0.5,-0.5]] },
+  ];
+  const uvs = [[0,1],[1,1],[1,0],[0,0]];
+  const iv = [], ii = []; let vc0 = 0;
+  for (const f of faces) {
+    for (let i=0;i<4;i++) iv.push(f.p[i][0],f.p[i][1],f.p[i][2], f.n[0],f.n[1],f.n[2], uvs[i][0],uvs[i][1]);
+    ii.push(vc0,vc0+1,vc0+2, vc0,vc0+2,vc0+3); vc0+=4;
+  }
+  const instVao = gl.createVertexArray();
+  gl.bindVertexArray(instVao);
+  const ivbo = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, ivbo); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(iv), gl.STATIC_DRAW);
+  const iibo = gl.createBuffer(); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, iibo); gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint16Array(ii), gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 32, 0);
+  gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 32, 12);
+  gl.enableVertexAttribArray(2); gl.vertexAttribPointer(2, 2, gl.FLOAT, false, 32, 24);
+  const makeIB = (loc) => {
+    const b = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, b);
+    gl.bufferData(gl.ARRAY_BUFFER, MAX_INST * 16, gl.DYNAMIC_DRAW);
+    gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, 4, gl.FLOAT, false, 16, 0);
+    gl.vertexAttribDivisor(loc, 1); return b;
+  };
+  const bPos = makeIB(3), bRot = makeIB(4), bPar = makeIB(5);
+  gl.bindVertexArray(null);
+  const pArr = new Float32Array(MAX_INST * 4);
+  const rArr = new Float32Array(MAX_INST * 4);
+  const aArr = new Float32Array(MAX_INST * 4);
+
+  const domeVao = gl.createVertexArray();
+  gl.bindVertexArray(domeVao);
+  const dvbo = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, dvbo);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 1,-1, 1,1, -1,-1, 1,1, -1,1]), gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+  gl.bindVertexArray(null);
+  const skyVao = gl.createVertexArray();
+
+  // Face-culled static terrain builder with baked AO!
+  const FACES = [
+    { d:[1,0,0],  p:[[1,0,1],[1,0,0],[1,1,0],[1,1,1]], s:0.86 },
+    { d:[-1,0,0], p:[[0,0,0],[0,0,1],[0,1,1],[0,1,0]], s:0.78 },
+    { d:[0,1,0],  p:[[0,1,1],[1,1,1],[1,1,0],[0,1,0]], s:1.00 },
+    { d:[0,-1,0], p:[[0,0,0],[1,0,0],[1,0,1],[0,0,1]], s:0.55 },
+    { d:[0,0,1],  p:[[0,0,1],[1,0,1],[1,1,1],[0,1,1]], s:0.90 },
+    { d:[0,0,-1], p:[[1,0,0],[0,0,0],[0,1,0],[1,1,0]], s:0.76 },
+  ];
+  // Fast flat Uint8Array voxel grids (50x faster than string-keyed Map!)
+  const R_WORLD = 38;
+  const GX0 = -R_WORLD, GZ0 = -R_WORLD, GY0 = -8;
+  const SX = R_WORLD * 2 + 1, SZ = R_WORLD * 2 + 1, SY = 28;
+  const B = {
+    AIR:0, GRASS:1, DIRT:2, STONE:3, COBBLE:4, WATER:5, LAVA:6, BEDROCK:7,
+    LOG:8, PLANKS:9, LEAVES:10, PINE:11, WINDOW:12, ROOF:13, GLOW:14, ASH:15,
+    MAGMA:16, OBSIDIAN:17, MOUNTAIN:18, SNOW:19, REDSTONE:20
+  };
+  const makeGrid = () => new Uint8Array(SX * SY * SZ);
+  const gIdx = (x,y,z) => ((y - GY0) * SZ + (z - GZ0)) * SX + (x - GX0);
+  const gSet = (g, x, y, z, b) => {
+    if (x < GX0 || x >= GX0 + SX || y < GY0 || y >= GY0 + SY || z < GZ0 || z >= GZ0 + SZ) return;
+    g[gIdx(x,y,z)] = b;
+  };
+  const gGet = (g, x, y, z) => {
+    if (x < GX0 || x >= GX0 + SX || y < GY0 || y >= GY0 + SY || z < GZ0 || z >= GZ0 + SZ) return 0;
+    return g[gIdx(x,y,z)];
+  };
+
+  function buildWorldMesh(grid, waterOnly) {
+    const verts = [], idx = []; let vc = 0;
+    const tileOf = (b, fi) => {
+      switch(b) {
+        case B.GRASS: return fi===2 ? T.GRASS_TOP : (fi===3 ? T.DIRT : T.GRASS_SIDE);
+        case B.DIRT: return T.DIRT;
+        case B.STONE: return T.STONE_BRICK;
+        case B.COBBLE: return T.COBBLE;
+        case B.WATER: return T.WATER;
+        case B.LAVA: return T.LAVA;
+        case B.BEDROCK: return T.BEDROCK;
+        case B.LOG: return T.OAK_LOG;
+        case B.PLANKS: return T.OAK_PLANKS;
+        case B.LEAVES: return T.LEAVES;
+        case B.PINE: return T.PINE;
+        case B.WINDOW: return T.WINDOW_GLOW;
+        case B.ROOF: return T.ROOF_TILE;
+        case B.GLOW: return T.GLOWSTONE;
+        case B.ASH: return T.ASH;
+        case B.MAGMA: return T.MAGMA;
+        case B.OBSIDIAN: return T.OBSIDIAN;
+        case B.MOUNTAIN: return T.MOUNTAIN;
+        case B.SNOW: return T.SNOW;
+        case B.REDSTONE: return T.REDSTONE_ON;
+        default: return T.STONE_BRICK;
+      }
+    };
+    const emOf = (b) => (b===B.LAVA||b===B.GLOW||b===B.WINDOW||b===B.REDSTONE) ? 1.0 : (b===B.MAGMA ? 0.48 : 0.0);
+
+    for (let y = GY0; y < GY0 + SY; y++) {
+      for (let z = GZ0; z < GZ0 + SZ; z++) {
+        for (let x = GX0; x < GX0 + SX; x++) {
+          const b = grid[gIdx(x,y,z)];
+          if (b === 0) continue;
+          if (waterOnly ? b !== B.WATER : b === B.WATER) continue;
+          const em = emOf(b);
+          for (let fi=0; fi<6; fi++) {
+            const f = FACES[fi];
+            const nb = gGet(grid, x+f.d[0], y+f.d[1], z+f.d[2]);
+            if (waterOnly ? (nb !== 0) : (nb !== 0 && nb !== B.WATER)) continue;
+            const tid = tileOf(b, fi);
+            const tx = (tid%8)/8, ty = Math.floor(tid/8)/4, du=1/8, dv=1/4, eps=0.002;
+            const uv4 = [[tx+eps,ty+dv-eps],[tx+du-eps,ty+dv-eps],[tx+du-eps,ty+eps],[tx+eps,ty+eps]];
+            const yOff = (b===B.WATER && fi===2) ? -0.15 : 0.0;
+            for (let i=0; i<4; i++) {
+              const vp = f.p[i];
+              const nbUp = gGet(grid, x+f.d[0], y+1, z+f.d[2]);
+              const ao = (waterOnly || em>0.3) ? 1.0 : (nbUp !== 0 && nbUp !== B.WATER && fi!==2 ? 0.80 : 1.0);
+              verts.push(x+vp[0], y+vp[1]+(vp[1]===1?yOff:0), z+vp[2], f.d[0],f.d[1],f.d[2], uv4[i][0],uv4[i][1], ao*f.s, em);
+            }
+            idx.push(vc,vc+1,vc+2, vc,vc+2,vc+3); vc+=4;
+          }
+        }
+      }
+    }
+    const vao = gl.createVertexArray(); gl.bindVertexArray(vao);
+    const vbo = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, vbo); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(verts), gl.STATIC_DRAW);
+    const ibo = gl.createBuffer(); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ibo); gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint32Array(idx), gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 40, 0);
+    gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 40, 12);
+    gl.enableVertexAttribArray(2); gl.vertexAttribPointer(2, 2, gl.FLOAT, false, 40, 24);
+    gl.enableVertexAttribArray(3); gl.vertexAttribPointer(3, 1, gl.FLOAT, false, 40, 32);
+    gl.enableVertexAttribArray(4); gl.vertexAttribPointer(4, 1, gl.FLOAT, false, 40, 36);
+    gl.bindVertexArray(null);
+    return { vao, count: idx.length };
+  }
+
+  // ---- BUILD EPIC VAST VALLEY (intact & mega-cratered!) ----
+  const intactGrid = makeGrid();
+  const craterGrid = makeGrid();
+  const putBoth = (x,y,z,b) => { gSet(intactGrid,x,y,z,b); gSet(craterGrid,x,y,z,b); };
+
+  for (let x = -R_WORLD; x <= R_WORLD; x++) {
+    for (let z = -R_WORLD; z <= R_WORLD; z++) {
+      const d = Math.hypot(x, z);
+      let h = -1;
+      // 360-degree unobstructed panoramic mountain amphitheater (low-profile ridges so fast orbit NEVER clips!)
+      if (d > 33) {
+        const ridge = Math.sin(x*0.17)*Math.cos(z*0.15)*2.8 + Math.sin(d*0.26)*2.0 + (d-33)*0.95;
+        h = Math.max(-1, Math.min(11, Math.floor(ridge)));
+      }
+      const riverZ = 18 + Math.sin(x * 0.14) * 3.5;
+      const inRiver = Math.abs(z - riverZ) < 2.2 && d < 31;
+
+      if (d <= 28) {
+        gSet(craterGrid, x, -7, z, B.BEDROCK);
+        if (inRiver) {
+          gSet(intactGrid, x, -2, z, B.COBBLE);
+          gSet(intactGrid, x, -1, z, B.WATER);
+          if (d > 22) {
+            gSet(craterGrid, x, -2, z, B.COBBLE);
+            gSet(craterGrid, x, -1, z, B.WATER);
+          }
+        } else {
+          gSet(intactGrid, x, -2, z, B.DIRT);
+          gSet(intactGrid, x, -1, z, (Math.abs(x)<=11&&Math.abs(z)<=11) ? B.STONE : B.GRASS);
+          const cd = Math.hypot(x, z) + Math.sin(x*0.4)*Math.cos(z*0.4)*1.8;
+          if (cd < 10.5) {
+            gSet(craterGrid, x, -6, z, cd < 6.8 ? B.LAVA : B.MAGMA);
+          } else if (cd < 15.5) {
+            gSet(craterGrid, x, -4, z, B.ASH);
+            gSet(craterGrid, x, -5, z, B.OBSIDIAN);
+          } else if (cd < 20.5) {
+            gSet(craterGrid, x, -2, z, B.ASH);
+            gSet(craterGrid, x, -3, z, B.DIRT);
+          } else {
+            gSet(craterGrid, x, -2, z, B.DIRT);
+            gSet(craterGrid, x, -1, z, cd < 23.5 ? B.COBBLE : B.GRASS);
+          }
+        }
+      } else {
+        for (let y = -1; y <= h; y++) {
+          const b = y >= 9 ? B.SNOW : (y === h ? B.GRASS : (y > 3 ? B.MOUNTAIN : B.DIRT));
+          putBoth(x, y, z, b);
+        }
+      }
+    }
+  }
+
+  for (let z = 10; z <= 14; z++) gSet(intactGrid, 0, 0, z, B.REDSTONE);
+
+  for (const [wx, wz] of [[-18, -10], [17, -11], [0, -21]]) {
+    for (let y = -5; y <= 6; y++) gSet(craterGrid, wx, y, wz, B.WATER);
+    for (let zOff = -1; zOff >= -3; zOff--) gSet(craterGrid, wx, 6, wz + zOff, B.WATER);
+  }
+
+  const addTower = (grid, cx, cz, h, w=2) => {
+    for (let y=0; y<=h; y++) {
+      for (let dx=-w; dx<=w; dx++) for (let dz=-w; dz<=w; dz++) {
+        if (Math.abs(dx)!==w && Math.abs(dz)!==w) continue;
+        if (y===h && (Math.abs(dx)+Math.abs(dz))%2===1) continue;
+        const isWin = y>=2 && y<=h-2 && y%3===0 && (dx===0||dz===0);
+        gSet(grid, cx+dx, y, cz+dz, isWin ? B.WINDOW : B.STONE);
+      }
+    }
+  };
+  addTower(intactGrid, -17, -9, 10, 2);
+  addTower(intactGrid, 17, -9, 10, 2);
+  addTower(intactGrid, -17, 7, 8, 2);
+  addTower(intactGrid, 17, 7, 8, 2);
+  addTower(craterGrid, -23, -10, 5, 2);
+  addTower(craterGrid, 23, -10, 4, 2);
+
+  const addCottage = (grid, cx, cz) => {
+    for (let y=0; y<=2; y++) for (let dx=-1; dx<=1; dx++) for (let dz=-1; dz<=1; dz++) {
+      if (y===1 && dx===0 && dz===1) gSet(grid, cx+dx, y, cz+dz, B.WINDOW);
+      else if (Math.abs(dx)===1 || Math.abs(dz)===1) gSet(grid, cx+dx, y, cz+dz, B.PLANKS);
+    }
+    for (let dx=-2; dx<=2; dx++) for (let dz=-2; dz<=2; dz++) gSet(grid, cx+dx, 3, cz+dz, B.ROOF);
+    for (let dx=-1; dx<=1; dx++) for (let dz=-1; dz<=1; dz++) gSet(grid, cx+dx, 4, cz+dz, B.ROOF);
+  };
+  addCottage(intactGrid, -12, 22);
+  addCottage(intactGrid, -5, 24);
+  addCottage(intactGrid, 6, 24);
+  addCottage(intactGrid, 13, 21);
+  addCottage(craterGrid, -16, 25);
+  addCottage(craterGrid, 16, 24);
+
+  const addTree = (grid, tx, tz, pine) => {
+    const th = pine ? 5 : 3;
+    for (let y=0; y<th; y++) gSet(grid, tx, y, tz, B.LOG);
+    if (pine) {
+      for (let y=2; y<=6; y++) {
+        const rad = y>=5 ? 1 : (y===2 ? 2 : 1);
+        for (let dx=-rad; dx<=rad; dx++) for (let dz=-rad; dz<=rad; dz++) {
+          if (Math.abs(dx)+Math.abs(dz) > rad + (y===2?0:1)) continue;
+          gSet(grid, tx+dx, y, tz+dz, B.PINE);
+        }
+      }
+      gSet(grid, tx, 7, tz, B.PINE);
+    } else {
+      for (let dx=-1; dx<=1; dx++) for (let dz=-1; dz<=1; dz++) for (let y=2; y<=3; y++) {
+        if (y===3 && Math.abs(dx)===1 && Math.abs(dz)===1) continue;
+        gSet(grid, tx+dx, y, tz+dz, B.LEAVES);
+      }
+      gSet(grid, tx, 4, tz, B.LEAVES);
+    }
+  };
+  const forestCoords = [
+    [-22, 4], [-25, -2], [-21, 13], [-14, 15], [14, 14], [22, 4], [24, -4],
+    [22, 13], [-24, -18], [24, -18], [-12, -22], [11, -22], [0, -24],
+    [-20, 22], [20, 22], [-27, 10], [27, 10], [-28, -12], [28, -12]
+  ];
+  forestCoords.forEach(([fx, fz], i) => {
+    addTree(intactGrid, fx, fz, i % 2 === 0);
+    if (Math.hypot(fx, fz) > 21) addTree(craterGrid, fx, fz, i % 2 === 0);
+  });
+
+  const meshIntactSolid = buildWorldMesh(intactGrid, false);
+  const meshIntactWater = buildWorldMesh(intactGrid, true);
+  const meshCraterSolid = buildWorldMesh(craterGrid, false);
+  const meshCraterWater = buildWorldMesh(craterGrid, true);
+
+  // ---- COLOSSAL 20x25x20 = 10,000 TNT MEGA-COLOSSUS (rendered via outer surface cells!) ----
+  const tntCells = [];
+  for (let y = 0; y < 25; y++) {
+    for (let x = -10; x < 10; x++) {
+      for (let z = -10; z < 10; z++) {
+        const isShell = (x===-10 || x===9 || z===-10 || z===9 || y===24 || y===0);
+        const isInnerSample = (!isShell && (x%2===0 && y%2===0 && z%2===0));
+        if (!isShell && !isInnerSample) continue;
+        const cx = x + 0.5, cy = y + 0.5, cz = z + 0.5;
+        const dTop = Math.hypot(cx * 0.9, (24.5 - cy) * 0.72, cz * 0.9);
+        const jitter = (rng() - 0.5) * 0.55;
+        let detT;
+        if (y === 24 && Math.hypot(cx, cz) < 2.2) detT = 0.65;
+        else {
+          const norm = Math.max(0, Math.min(1, (dTop + jitter) / 22.5));
+          detT = 0.72 + Math.pow(norm, 0.76) * 3.88;
+        }
+        tntCells.push({
+          x: cx, y: cy, z: cz,
+          scale: isShell ? 1.0 : 1.92,
+          detT,
+          primeStart: detT === 0.65 ? 0.0 : Math.max(0, detT - (0.35 + rng() * 0.28)),
+          yHop: detT === 0.65 ? 1 : 0
+        });
+      }
+    }
+  }
+  // 4 Secondary TNT Bastion Towers flanking the valley!
+  const bastions = [[-14, 10], [14, 10], [-14, -13], [14, -13]];
+  bastions.forEach(([bx, bz], bi) => {
+    for (let y = 0; y < 8; y++) for (let dx = -1; dx <= 1; dx++) for (let dz = -1; dz <= 1; dz++) {
+      if (Math.abs(dx)===0 && Math.abs(dz)===0 && y>0 && y<7) continue;
+      const dt = 1.65 + bi * 0.22 + (7 - y) * 0.14 + rng() * 0.18;
+      tntCells.push({ x: bx+dx+0.5, y: y+0.5, z: bz+dz+0.5, scale: 1.0, detT: dt, primeStart: dt - 0.45, yHop: 0 });
+    }
+  });
+
+  // Explosion waves for lights & shockwave rings
+  const waves = [
+    { t: 0.65, x: 0, y: 24, z: 0, pow: 1.0, rMax: 24 },
+    { t: 1.45, x: -6, y: 18, z: 6, pow: 0.9, rMax: 26 },
+    { t: 1.95, x: -14, y: 4, z: 10, pow: 0.85, rMax: 18 },
+    { t: 2.35, x: 14, y: 4, z: 10, pow: 0.85, rMax: 18 },
+    { t: 2.85, x: 4, y: 13, z: -4, pow: 1.15, rMax: 32 },
+    { t: 3.45, x: -5, y: 9, z: 5, pow: 1.25, rMax: 36 },
+    { t: 4.05, x: 3, y: 6, z: -3, pow: 1.4, rMax: 42 },
+    { t: 4.60, x: 0, y: 4, z: 0, pow: 2.2, rMax: 58 },
+  ];
+
+  // Precomputed massive flying debris chunks & fireballs (1,100 instances!)
+  const debris = [];
+  for (let i = 0; i < 1100; i++) {
+    const wi = i < 340 ? waves.length - 1 : Math.floor(rng() * (waves.length - 1));
+    const w = waves[wi];
+    const isCore = wi === waves.length - 1;
+    const t0 = w.t + rng() * 0.14;
+    const ang = rng() * Math.PI * 2;
+    const elev = 0.18 + rng() * 1.15;
+    const spd = (isCore ? 16 : 9) + rng() * (isCore ? 26 : 16);
+    const kind = rng() < 0.32 ? 'fire' : (rng() < 0.60 ? 'tnt' : (rng() < 0.84 ? 'stone' : 'smoke'));
+    debris.push({
+      t0, life: kind==='fire' ? 0.8+rng()*0.6 : (kind==='smoke' ? 1.8+rng()*1.4 : 2.6+rng()*2.0),
+      x: w.x+(rng()-0.5)*8, y: w.y+(rng()-0.5)*6, z: w.z+(rng()-0.5)*8,
+      vx: Math.cos(ang)*Math.cos(elev)*spd,
+      vy: Math.sin(elev)*spd + (kind==='smoke' ? 5.0 : 3.5),
+      vz: Math.sin(ang)*Math.cos(elev)*spd,
+      rx: (rng()-0.5)*9, ry: (rng()-0.5)*9, rz: (rng()-0.5)*9,
+      sz: kind==='smoke' ? 1.6+rng()*1.6 : (kind==='fire' ? 1.0+rng()*1.1 : 0.48+rng()*0.68),
+      kind
+    });
+  }
+
+  // Towering Volumetric Voxel Mushroom Cloud (nuclear fireball stem + glowing under-lit billowing cap!)
+  const cloudVoxels = [];
+  for (let i = 0; i < 150; i++) {
+    const h = i / 150;
+    const ang = rng() * Math.PI * 2;
+    const rad = (2.6 + (1.0 - Math.sin(h * Math.PI)) * 2.4) * (0.55 + rng() * 0.65);
+    cloudVoxels.push({
+      ang, rad, baseY: h * 26.5, sz: 1.9 + rng() * 1.3,
+      hot: h < 0.72 || rng() < 0.55, ph: rng() * Math.PI * 2, isCap: false
+    });
+  }
+  for (let i = 0; i < 240; i++) {
+    const ang = rng() * Math.PI * 2;
+    const rN = Math.pow(rng(), 0.55);
+    const rad = rN * 18.5;
+    const domeY = 24.5 + Math.cos(rN * Math.PI * 0.5) * 11.5 + (rng() - 0.5) * 2.6;
+    cloudVoxels.push({
+      ang, rad, baseY: domeY, sz: 2.5 + rng() * 1.9,
+      hot: domeY < 31.8 && (rN < 0.85 || rng() < 0.45), ph: rng() * Math.PI * 2, isCap: true
+    });
+  }
+
+  // Rising golden embers inside mega-crater
+  const embers = [];
+  for (let i = 0; i < 110; i++) {
+    embers.push({ x:(rng()-0.5)*28, z:(rng()-0.5)*28, spd:2.2+rng()*4.0, ph:rng()*Math.PI*2, sz:0.25+rng()*0.32 });
+  }
+
+  // Matrix math
+  const norm3 = (v) => { const l=Math.hypot(v[0],v[1],v[2])||1; return [v[0]/l,v[1]/l,v[2]/l]; };
+  const cross3 = (a,b) => [a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]];
+  const dot3 = (a,b) => a[0]*b[0]+a[1]*b[1]+a[2]*b[2];
+  const persp = (f,a,n,fa) => { const s=1/Math.tan(f/2), nf=1/(n-fa); return new Float32Array([s/a,0,0,0, 0,s,0,0, 0,0,(fa+n)*nf,-1, 0,0,2*fa*n*nf,0]); };
+  const lookAt = (e,tg,u) => {
+    const z=norm3([e[0]-tg[0],e[1]-tg[1],e[2]-tg[2]]), x=norm3(cross3(u,z)), y=cross3(z,x);
+    return new Float32Array([x[0],y[0],z[0],0, x[1],y[1],z[1],0, x[2],y[2],z[2],0, -dot3(x,e),-dot3(y,e),-dot3(z,e),1]);
+  };
+  const mul = (a,b) => { const o=new Float32Array(16); for(let c=0;c<4;c++) for(let r=0;r<4;r++) o[c*4+r]=a[r]*b[c*4]+a[4+r]*b[c*4+1]+a[8+r]*b[c*4+2]+a[12+r]*b[c*4+3]; return o; };
+  const smooth = (a,b,x) => { const u=Math.max(0,Math.min(1,(x-a)/(b-a))); return u*u*(3-2*u); };
+
+  function drawScene(t) {
+    const aspect = W / H;
+    const showCrater = t >= 4.66;
+
+    let blastInt = 0, blastPos = [0, 24, 0], flash = 0;
+    for (const w of waves) {
+      const dt = t - w.t;
+      if (dt >= 0 && dt < 1.3) {
+        const bi = w.pow * Math.exp(-dt * 3.5) * 4.5;
+        if (bi > blastInt) { blastInt = bi; blastPos = [w.x, w.y, w.z]; }
+        if (dt < 0.09) flash = Math.max(flash, (1 - dt/0.09) * (w.t === 4.6 ? 0.42 : 0.16));
+      }
+    }
+    if (showCrater) {
+      const lg = 3.2 * (0.85 + 0.15 * Math.sin(t * 7));
+      if (lg > blastInt) { blastInt = lg; blastPos = [0, -3.0, 0]; }
+    }
+
+    // BOLD 330° (5.8 rad) IMAX DRONE ORBIT — brisk sweep around the towering TNT right from t=0.0s!
+    const pull = smooth(2.2, 5.0, t);
+    const orbitEnd = smooth(4.8, 10.0, t);
+    // Non-linear angle curve: fast energetic spin around TNT (0..2.6s ~ 115°), steady sweep through blast & mushroom cloud!
+    const angleAt = (sec) => 0.35 + (sec / 10.0) * 5.8 + 0.38 * Math.sin((sec / 10.0) * Math.PI * 1.15);
+    const orbitAng = angleAt(t);
+    const angVel = (angleAt(Math.min(10, t + 0.05)) - angleAt(Math.max(0, t - 0.05))) / 0.10;
+    const dist = 42.0 + 2.5 * Math.sin(t * 1.1) + pull * 21.0 - orbitEnd * 2.5;
+    const camY = 12.8 + 2.8 * Math.sin(t * 0.95) + pull * 19.5 - orbitEnd * 6.0;
+    const lookY = 13.5 - smooth(3.4, 5.6, t) * 4.2 + smooth(5.0, 8.2, t) * 4.8;
+
+    let sh = 0;
+    for (const w of waves) {
+      const dt = t - w.t;
+      if (dt >= 0 && dt < 0.55) sh = Math.max(sh, w.pow * Math.exp(-dt * 7.5) * 0.85);
+    }
+    const sx = Math.sin(t*83.1)*sh, sy = Math.cos(t*97.3)*sh;
+    const camPos = [Math.sin(orbitAng)*dist + sx, camY + sy, Math.cos(orbitAng)*dist];
+    const target = [sx*0.2, lookY + sy*0.2, 0];
+    const camDir = norm3([target[0]-camPos[0], target[1]-camPos[1], target[2]-camPos[2]]);
+    // Dynamic drone banking roll proportional to orbital angular velocity!
+    const roll = Math.max(-0.10, Math.min(0.10, -0.055 * angVel));
+    const camRight0 = norm3(cross3(camDir, [0,1,0]));
+    const camUp0 = cross3(camRight0, camDir);
+    const cr = Math.cos(roll), sr = Math.sin(roll);
+    const camRight = norm3([camRight0[0]*cr + camUp0[0]*sr, camRight0[1]*cr + camUp0[1]*sr, camRight0[2]*cr + camUp0[2]*sr]);
+    const camUp = cross3(camRight, camDir);
+    // Dynamic FOV punch on crown blast (0.65s) and core blast (4.60s)!
+    const fovPunch =
+      0.08 * Math.exp(-Math.pow((t - 0.65) / 0.25, 2.0)) +
+      0.14 * Math.exp(-Math.pow((t - 4.60) / 0.32, 2.0));
+    const VP = mul(persp(0.84 + fovPunch, aspect, 0.8, 220), lookAt(camPos, target, camUp));
+
+    gl.viewport(0, 0, W, H);
+    gl.clearColor(0.05, 0.06, 0.14, 1);
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+
+    gl.disable(gl.DEPTH_TEST);
+    gl.useProgram(skyProg);
+    gl.bindVertexArray(skyVao);
+    gl.uniform1f(gl.getUniformLocation(skyProg, 'uTime'), t);
+    gl.uniform1f(gl.getUniformLocation(skyProg, 'uFlash'), flash + blastInt * 0.05);
+    gl.uniform3fv(gl.getUniformLocation(skyProg, 'uCamDir'), camDir);
+    gl.uniform3fv(gl.getUniformLocation(skyProg, 'uCamRight'), camRight);
+    gl.uniform3fv(gl.getUniformLocation(skyProg, 'uCamUp'), camUp);
+    gl.uniform1f(gl.getUniformLocation(skyProg, 'uAspect'), aspect);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+    gl.enable(gl.DEPTH_TEST);
+    gl.enable(gl.CULL_FACE);
+    gl.cullFace(gl.BACK);
+    gl.useProgram(voxProg);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, atlasTex);
+    gl.uniform1i(gl.getUniformLocation(voxProg, 'uAtlas'), 0);
+    gl.uniformMatrix4fv(gl.getUniformLocation(voxProg, 'uVP'), false, VP);
+    gl.uniform1f(gl.getUniformLocation(voxProg, 'uTime'), t);
+    gl.uniform3fv(gl.getUniformLocation(voxProg, 'uBlastPos'), blastPos);
+    gl.uniform1f(gl.getUniformLocation(voxProg, 'uBlastInt'), blastInt);
+    gl.uniform3fv(gl.getUniformLocation(voxProg, 'uCamPos'), camPos);
+
+    const sMesh = showCrater ? meshCraterSolid : meshIntactSolid;
+    const wMesh = showCrater ? meshCraterWater : meshIntactWater;
+    gl.uniform1f(gl.getUniformLocation(voxProg, 'uIsWater'), 0.0);
+    gl.bindVertexArray(sMesh.vao);
+    gl.drawElements(gl.TRIANGLES, sMesh.count, gl.UNSIGNED_INT, 0);
+
+    gl.uniform1f(gl.getUniformLocation(voxProg, 'uIsWater'), 1.0);
+    gl.bindVertexArray(wMesh.vao);
+    gl.drawElements(gl.TRIANGLES, wMesh.count, gl.UNSIGNED_INT, 0);
+
+    let ic = 0;
+    const push = (x,y,z,sc,rx,ry,rz,tile,fl,em,al) => {
+      if (ic >= MAX_INST) return;
+      const o = ic * 4;
+      pArr[o]=x; pArr[o+1]=y; pArr[o+2]=z; pArr[o+3]=sc;
+      rArr[o]=rx; rArr[o+1]=ry; rArr[o+2]=rz; rArr[o+3]=tile;
+      aArr[o]=fl; aArr[o+1]=em; aArr[o+2]=0; aArr[o+3]=al;
+      ic++;
+    };
+
+    for (let i = 0; i < tntCells.length; i++) {
+      const c = tntCells[i];
+      if (t >= c.detT) continue;
+      let sc = c.scale, fl = 0, yOff = 0;
+      if (t >= c.primeStart) {
+        const u = (t - c.primeStart) / Math.max(0.05, c.detT - c.primeStart);
+        fl = Math.sin(u * Math.PI * (6 + u * 8)) > 0 ? 0.94 : 0.0;
+        sc *= 1.0 + Math.pow(Math.max(0, u), 3.0) * 0.16;
+        if (c.yHop) yOff = Math.sin(Math.min(1, u*1.5)*Math.PI)*0.6;
+      }
+      // Keep top crown dramatically primed & flashing at t=0.0s for instant hook!
+      if (t < 0.68 && c.y >= 22.0 && Math.hypot(c.x, c.z) < 7.5) {
+        fl = Math.max(fl, Math.sin(t * 26.0 + c.x * 0.6 + c.z * 0.6) > -0.15 ? 0.94 : 0.0);
+      }
+      push(c.x, c.y + yOff, c.z, sc, 0, 0, 0, 0, fl, fl * 0.65, 1.0);
+    }
+
+    if (t < 0.72) {
+      for (let i = 0; i < 36; i++) {
+        const pt = ((t * 4.0 + i * 0.11) % 0.65);
+        const ang = i * 2.2 + t * 5.0;
+        push(Math.cos(ang)*pt*5.0, 25.3 + pt*7.0 - pt*pt*8.5, Math.sin(ang)*pt*5.0, 0.35*(1-pt), t*5, i, 0, T.FIRE_HOT, 0.4, 1.0, 1.0);
+      }
+    }
+
+    for (let i = 0; i < debris.length; i++) {
+      const p = debris[i];
+      const dt = t - p.t0;
+      if (dt < 0 || dt > p.life) continue;
+      const u = dt / p.life;
+      const g = p.kind==='smoke' ? -2.2 : (p.kind==='fire' ? 1.0 : 18.0);
+      const py = p.y + p.vy*dt - 0.5*g*dt*dt;
+      const tile = p.kind==='fire' ? (u<0.4?T.FIRE_HOT:T.FIRE_ORANGE) : (p.kind==='smoke' ? T.SMOKE_DARK : (p.kind==='tnt' ? T.DEBRIS_TNT : T.DEBRIS_STONE));
+      const sc = p.kind==='fire' ? p.sz*(1.3-u*0.85) : (p.kind==='smoke' ? p.sz*(0.75+u*1.1) : p.sz*(1.0-u*0.35));
+      push(p.x+p.vx*dt, py, p.z+p.vz*dt, sc, p.rx*dt, p.ry*dt, p.rz*dt, tile, p.kind==='fire'&&u<0.18?0.75:0, p.kind==='fire'?1.0:0.0, 1.0);
+    }
+
+    if (t >= 4.45) {
+      const grow = smooth(4.45, 7.6, t);
+      const rise = smooth(4.45, 10.0, t) * 7.0;
+      for (const cv of cloudVoxels) {
+        const ang = cv.ang + t * (cv.isCap ? 0.22 : 0.45);
+        const rr = cv.rad * (cv.isCap ? (0.35 + grow * 0.72) : (0.5 + grow * 0.6));
+        const cy = -2.0 + (cv.baseY * grow) + (cv.isCap ? rise : rise * 0.45) + Math.sin(t*2.4+cv.ph)*0.45;
+        const tile = cv.hot ? (cv.isCap ? T.FIRE_ORANGE : T.FIRE_HOT) : (cv.isCap ? T.SMOKE_LIT : T.SMOKE_DARK);
+        const em = cv.hot ? (1.0 - (t-4.6)*0.08) : 0.0;
+        push(Math.cos(ang)*rr, cy, Math.sin(ang)*rr, cv.sz * (0.45 + grow * 0.65), t*0.3+cv.ph, ang, 0, tile, 0.0, Math.max(0.0, em), 1.0);
+      }
+    }
+
+    if (showCrater) {
+      for (const e of embers) {
+        const ey = -4.5 + ((t * e.spd + e.ph) % 24.0);
+        push(e.x + Math.sin(t*1.8+e.ph)*1.2, ey, e.z + Math.cos(t*1.5+e.ph)*1.2, e.sz*(1-ey/28), t*2, e.ph, 0, T.FIRE_HOT, 0.3, 1.0, 1.0);
+      }
+    }
+
+    gl.useProgram(instProg);
+    gl.bindVertexArray(instVao);
+    gl.uniformMatrix4fv(gl.getUniformLocation(instProg, 'uVP'), false, VP);
+    gl.uniform1i(gl.getUniformLocation(instProg, 'uAtlas'), 0);
+    gl.uniform3fv(gl.getUniformLocation(instProg, 'uBlastPos'), blastPos);
+    gl.uniform1f(gl.getUniformLocation(instProg, 'uBlastInt'), blastInt);
+    gl.bindBuffer(gl.ARRAY_BUFFER, bPos); gl.bufferSubData(gl.ARRAY_BUFFER, 0, pArr.subarray(0, ic*4));
+    gl.bindBuffer(gl.ARRAY_BUFFER, bRot); gl.bufferSubData(gl.ARRAY_BUFFER, 0, rArr.subarray(0, ic*4));
+    gl.bindBuffer(gl.ARRAY_BUFFER, bPar); gl.bufferSubData(gl.ARRAY_BUFFER, 0, aArr.subarray(0, ic*4));
+    gl.drawElementsInstanced(gl.TRIANGLES, ii.length, gl.UNSIGNED_SHORT, 0, ic);
+
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE);
+    gl.disable(gl.CULL_FACE);
+    gl.depthMask(false);
+    gl.useProgram(domeProg);
+    gl.bindVertexArray(domeVao);
+    gl.uniformMatrix4fv(gl.getUniformLocation(domeProg, 'uVP'), false, VP);
+    for (const w of [waves[0], waves[4], waves[7]]) {
+      const dt = t - w.t;
+      if (dt >= 0 && dt < 0.92) {
+        const u = dt / 0.92;
+        gl.uniform3f(gl.getUniformLocation(domeProg, 'uCenter'), w.x, Math.max(0.4, w.y * 0.25), w.z);
+        gl.uniform1f(gl.getUniformLocation(domeProg, 'uRadius'), 3.0 + u * w.rMax);
+        gl.uniform1f(gl.getUniformLocation(domeProg, 'uAlpha'), (1.0 - u) * (w.t === 4.6 ? 1.0 : 0.72));
+        gl.drawArrays(gl.TRIANGLES, 0, 6);
+      }
+    }
+    gl.depthMask(true);
+    gl.disable(gl.BLEND);
+  }
+
+  window.renderAt = (t) => drawScene(Math.max(0, Math.min(DURATION, Number(t) || 0)));
+  window.__shaderStatus = 'ok';
+  window.renderAt(0);
+
+  if (!MANUAL) {
+    const t0 = performance.now();
+    const loop = (now) => {
+      window.renderAt(((now - t0) / 1000) % DURATION);
+      requestAnimationFrame(loop);
+    };
+    requestAnimationFrame(loop);
+  }
+})();
+</script>
+</body>
+</html>

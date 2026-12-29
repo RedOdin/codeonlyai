@@ -246,6 +246,10 @@
     aspect-ratio: 9 / 14;
     max-height: 540px;
   }
+  .frame-wrap.portrait-916 {
+    aspect-ratio: 9 / 16;
+    max-height: 580px;
+  }
   iframe {
     width: 100%;
     height: 100%;
@@ -348,6 +352,251 @@
     </div>
   </header>
 
+  <!-- EPISODE 008 -->
+  <section class="card" id="ep008" data-episode>
+    <div class="ep-head">
+      <div class="ep-title">Episode 008 &mdash; 10,000 TNT Mega-Colossus (Blind Test)</div>
+      <div class="ep-meta">ChatGPT (GPT-6.3 Astra) vs Gemini (Gemini Neon) &middot; 10.0s Real-Time WebGL2</div>
+    </div>
+
+    <div class="controls">
+      <button class="btn btn-primary" data-play type="button">Pause</button>
+      <button class="btn" data-replay type="button">Replay 0:00</button>
+      <button class="btn" data-jump="4.6" type="button">Jump to Core Blast (4.6s)</button>
+      <div class="scrubber-wrap">
+        <input data-scrubber type="range" min="0" max="10" step="0.05" value="0" aria-label="Episode 008 timeline">
+        <span class="timer" data-timer>00:00.0 / 00:10.0</span>
+      </div>
+    </div>
+
+    <div class="grid">
+      <div class="scene-box">
+        <div class="scene-top">
+          <div class="model-tag"><span class="dot dot-cyan" style="background:#19c37d;box-shadow:0 0 10px #19c37d;"></span>MODEL A (TOP) &middot; ChatGPT (GPT-6.3 Astra)</div>
+          <span class="status" data-status>Loading shader&hellip;</span>
+        </div>
+        <div class="frame-wrap">
+          <iframe data-scene src="episodes/008-minecraft-mega-tnt/chatgpt-gpt63-astra.html?manual=1&amp;ui=0" title="ChatGPT GPT-6.3 Astra 10,000 TNT Mega-Colossus WebGL2" loading="eager"></iframe>
+        </div>
+        <div class="scene-actions">
+          <a class="btn btn-primary" href="episodes/008-minecraft-mega-tnt/chatgpt-gpt63-astra.html" target="_blank" rel="noopener">Open Fullscreen &#8599;</a>
+          <a class="btn" href="https://github.com/RedOdin/codeonlyai/blob/main/episodes/008-minecraft-mega-tnt/chatgpt-gpt63-astra.html" target="_blank" rel="noopener">View Source &lt;/&gt;</a>
+        </div>
+      </div>
+
+      <div class="scene-box">
+        <div class="scene-top">
+          <div class="model-tag"><span class="dot dot-cyan"></span>MODEL B (BOTTOM) &middot; Gemini (Gemini Neon)</div>
+          <span class="status" data-status>Loading shader&hellip;</span>
+        </div>
+        <div class="frame-wrap">
+          <iframe data-scene src="episodes/008-minecraft-mega-tnt/gemini-neon.html?manual=1&amp;ui=0" title="Gemini Neon 10,000 TNT Mega-Colossus WebGL2" loading="eager"></iframe>
+        </div>
+        <div class="scene-actions">
+          <a class="btn btn-primary" href="episodes/008-minecraft-mega-tnt/gemini-neon.html" target="_blank" rel="noopener">Open Fullscreen &#8599;</a>
+          <a class="btn" href="https://github.com/RedOdin/codeonlyai/blob/main/episodes/008-minecraft-mega-tnt/gemini-neon.html" target="_blank" rel="noopener">View Source &lt;/&gt;</a>
+        </div>
+      </div>
+    </div>
+
+    <div class="prompt-section">
+      <div class="prompt-head">
+        <h3>Exact 1-Shot Prompt (Episode 008 &mdash; 0 follow-ups, 0 textures, 0 Three.js)</h3>
+        <button class="btn btn-primary" data-copy="prompt008" type="button">Copy Exact Prompt</button>
+      </div>
+      <pre id="prompt008">Create a single, completely self-contained HTML file rendering a jaw-dropping, IMAX-scale 10.0-second real-time 3D WebGL2 / GLSL animation titled "10,000 TNT Mega-Colossus" — 100% pure procedural Minecraft-style voxel code only.
+
+### Strict Constraints
+- ONE single self-contained `.html` file using pure WebGL2 / GLSL (no external libraries, no Three.js, no CDNs, no external fonts, no external images/textures, no AI video generators).
+- Target viewport: `1080x960` full-bleed landscape frame. MUST respect `?w=&lt;width&gt;&amp;h=&lt;height&gt;` query params, DPR=1 when `manual=1`, CSS `width:100vw; height:100vh; overflow:hidden; margin:0; background:#090b16;`.
+- ZERO in-scene titles, brand names, watermarks, timers, counters, or HUD text (the outer battle frame handles all text cleanly).
+- Create WebGL2 context with `{ antialias: true, preserveDrawingBuffer: true, alpha: false, depth: true }` so `canvas.toDataURL('image/png')` always captures the exact complete rendered 3D scene.
+
+### Core Creative Direction: SUPER MASSIVE IMAX SCALE (Not a Tabletop Cube!)
+- **Vast Voxel World with Scale References:** Build a sweeping twilight Minecraft valley stretching toward distant voxel mountain ridges — complete with tiny **oak/pine forests, a medieval stone-brick castle with 4 watchtowers and glowing warm windows, cozy village cottages with lanterns, bridges, and a shimmering reflective river** — all **dwarfed** by a **COLOSSAL `20×25×20` (`10,000` blocks!) TNT Mega-Colossus** in the center of the valley, flanked by 4 smaller secondary TNT bastion towers!
+- **Authentic Crisp `16×16` Pixel-Art Texture Atlas:** Generate a procedural pixel-art atlas uploaded with **`gl.TEXTURE_MAG_FILTER = gl.NEAREST` and `gl.TEXTURE_MIN_FILTER = gl.NEAREST`** (never blurry plastic cubes!). Include iconic red-white-black `TNT` blocks (side with readable pixel `TNT` lettering + top dynamite sticks &amp; fuse), stone brick, cobblestone, grass top/side, dirt, oak log/planks, leaves, reflective water, animated molten lava, obsidian/bedrock, glowstone/torch light, scorched ash, fiery blast cubes, and dark smoke voxels.
+- **High-Contrast Lighting — ZERO Milky Fog, ZERO Whiteout:** Rich deep twilight sunset sky (`#090d22` zenith → warm amber-crimson horizon `#9c4328`), crisp directional sunset key + cool moonlight rim, **baked per-vertex voxel ambient occlusion**, dynamic warm orange blast point lighting reflecting on the river &amp; valley, and subtle far-distance haze ONLY on distant mountain silhouettes (NEVER dense linear fog washing out shadows!).
+- **Safe Framing (`1080×960`):** Keep the colossal TNT citadel, valley explosions, mushroom cloud core, and mega-crater comfortably centered inside `X = 8%..82%`, `Y = 14%..72%` of the frame so split-screen UI badges and mobile overlays never hide the hero action.
+
+### Exact 10.0-Second IMAX Retention &amp; Choreography (`0.0s` to `10.0s`)
+1. **`t = 0.00–0.65s` — SKYSCRAPER LOW-ANGLE HOOK (Action from frame 0!):**
+   - Dramatic low-angle camera near the village riverbank looking **UP** at the colossal 10,000-TNT Mega-Colossus towering behind tiny trees and village cottages.
+   - Upper TNT tiers and a glowing redstone spark trail are ALREADY flashing blinding white and spitting bright sparks (`tsss…`).
+2. **`t = 0.65–2.60s` — CROWN DETONATION &amp; VALLEY CHAIN REACTION:**
+   - At `t = 0.65s`, the first cataclysmic blast blows open the top crown with a crisp brief flash, camera shake, and expanding orange shockwave dome!
+   - Dozens of flashing primed TNT cubes rain down onto the stone-brick castle towers, secondary TNT bastions, and forests, setting off cascading multi-point chain explosions across the valley.
+3. **`t = 2.60–4.80s` — APOCALYPTIC RUNAWAY (`10 → 300 → 2,500 → 10,000 TNT`):**
+   - Camera pulls rapidly backward &amp; upward like an IMAX helicopter drone as the entire 10,000-TNT Mega-Colossus tears itself apart in escalating blasts!
+   - Expanding glowing shockwave domes swallow the fortress and hillsides while **1,000+ spinning voxel debris chunks, flaming embers, and billowing smoke cubes** erupt across the twilight sky.
+4. **`t = 4.60–8.20s` — CORE BLAST, TOWERING MUSHROOM CLOUD &amp; BEDROCK/LAVA MEGA-CRATER:**
+   - At `t = 4.60–4.80s`, the massive core detonation carves a **gigantic terraced mega-crater** straight down through the valley to dark **bedrock and glowing molten lava lakes**, with broken **blue waterfalls pouring off shattered cliff ledges** into the steaming glowing pit!
+   - Above the crater, a **towering glowing volumetric voxel mushroom cloud** (molten orange-lit stem + massive billowing illuminated cap rising 40+ blocks high!) dominates the twilight sky.
+5. **`t = 8.20–10.00s` — GRAND ORBITAL FINALE:**
+   - Sweeping high-angle orbital reveal showcasing the apocalyptic mega-crater, pouring waterfalls, glowing lava basin, floating embers, and rising mushroom plume — crisp, vibrant, high-contrast all the way to `t = 10.0s` (NO fade to black!).
+
+### Mandatory Technical Contract (Deterministic 60fps Headless Capture)
+- Parse URL query params:
+  - `manual=1`: disable `requestAnimationFrame` auto-loop and render strictly when `window.renderAt(t)` is called.
+  - `w` and `h`: set `canvas.width = parseInt(w)` and `canvas.height = parseInt(h)` (DPR=1 when `manual=1`).
+- Expose `window.renderAt(t)` for `0.0 &lt;= t &lt;= 10.0`. Must be **100% deterministic** for any `t` called out of order (zero NaN, zero black frames, zero camera clipping inside terrain/blocks, zero state corruption when seeking backwards!).
+- Immediately set `window.__shaderStatus = 'ok'` once WebGL2 initialization and shader compilation succeed (or set it to the error message string on failure).
+- When `manual` is NOT set, run a smooth live `requestAnimationFrame` loop over `0..10.0s` so opening the HTML directly in a browser works immediately.</pre>
+    </div>
+  </section>
+
+  <!-- EPISODE 007A -->
+  <section class="card" id="ep007a" data-episode>
+    <div class="ep-head">
+      <div class="ep-title">Episode 007A &mdash; Cyan or Gold? The 3rd Hit Wins (+1&deg; Replay)</div>
+      <div class="ep-meta">Pure Canvas2D 2D Physics &middot; 10.61s Deterministic Simulation</div>
+    </div>
+
+    <div class="controls">
+      <button class="btn btn-primary" data-play type="button">Pause</button>
+      <button class="btn" data-replay type="button">Replay 0:00</button>
+      <button class="btn" data-jump="6.93" type="button">Jump to +1&deg; Replay (6.93s)</button>
+      <div class="scrubber-wrap">
+        <input data-scrubber type="range" min="0" max="10.61" step="0.05" value="0" aria-label="Episode 007A timeline">
+        <span class="timer" data-timer>00:00.0 / 00:10.6</span>
+      </div>
+    </div>
+
+    <div class="grid-solo">
+      <div class="scene-box" data-engine="Live Canvas2D">
+        <div class="scene-top">
+          <div class="model-tag"><span class="dot dot-cyan"></span>Single HTML File &middot; Cyan 37&deg; vs Gold 112&deg;</div>
+          <span class="status" data-status>Loading canvas&hellip;</span>
+        </div>
+        <div class="frame-wrap portrait-916">
+          <iframe data-scene src="episodes/007a-unlock-press/scene.html?manual=1&amp;ui=0" title="Episode 007A Cyan or Gold 3rd Hit Wins Live Canvas2D" loading="lazy"></iframe>
+        </div>
+        <div class="scene-actions">
+          <a class="btn btn-primary" href="episodes/007a-unlock-press/scene.html" target="_blank" rel="noopener">Open Fullscreen &#8599;</a>
+          <a class="btn" href="https://github.com/RedOdin/codeonlyai/blob/main/episodes/007a-unlock-press/scene.html" target="_blank" rel="noopener">View Source &lt;/&gt;</a>
+        </div>
+      </div>
+
+      <div class="prompt-section inline">
+        <div class="prompt-head">
+          <h3>Simulation Spec (Episode 007A &mdash; Pure Code, 0 AI Video)</h3>
+          <button class="btn btn-primary" data-copy="spec007a" type="button">Copy Spec</button>
+        </div>
+        <pre id="spec007a">Format: Single self-contained HTML5 Canvas2D deterministic simulation (1080x1920 @ 60fps, 10.61s seamless reset loop).
+
+Honesty note: This is NOT a 2-model LLM battle — it is a single deterministic 2D elastic physics simulation pre-computed with Python and rendered frame-for-frame in pure Canvas2D (0 AI video generators, 0 external assets).
+
+Physics &amp; Mechanics:
+- Two equal elastic spheres: CYAN (launch angle 37 deg) vs GOLD (launch angle 112 deg), starting speed 640 px/s.
+- Speed clamped cleanly to 480–1050 px/s while the hydraulic press accelerates (28 -> 42 -> 56 px/s; total wall travel 95.1%).
+- 3-layer bottom lock: whoever lands the 3rd hit unlocks the gate and wins.
+- Main run (0.00–6.93s): Cyan breaks the first two layers, Gold steals the 3rd hit at 5.42s.
+- +1 deg Ghost Replay (6.93–10.13s): Changing ONLY Cyan's launch angle from 37 deg to 38 deg flips the winner to Cyan at 5.82s (shown inside the replay timeline).
+- Procedural reset back into t = 0.00s (10.13–10.61s).</pre>
+      </div>
+    </div>
+  </section>
+
+  <!-- EPISODE 007B -->
+  <section class="card" id="ep007b" data-episode>
+    <div class="ep-head">
+      <div class="ep-title">Episode 007b &mdash; Orbit Press (1 &rarr; 4,096 Balls)</div>
+      <div class="ep-meta">Pure Canvas2D Chaos Physics &middot; 28.4s Real-Time Simulation</div>
+    </div>
+
+    <div class="controls">
+      <button class="btn btn-primary" data-play type="button">Pause</button>
+      <button class="btn" data-replay type="button">Replay 0:00</button>
+      <button class="btn" data-jump="25.8" type="button">Jump to Center Collapse (25.8s)</button>
+      <div class="scrubber-wrap">
+        <input data-scrubber type="range" min="0" max="28.4" step="0.05" value="0" aria-label="Episode 007b timeline">
+        <span class="timer" data-timer>00:00.0 / 00:28.4</span>
+      </div>
+    </div>
+
+    <div class="grid-solo">
+      <div class="scene-box" data-engine="Live Canvas2D">
+        <div class="scene-top">
+          <div class="model-tag"><span class="dot dot-amber"></span>Single HTML File &middot; 12 Doublings to Collapse</div>
+          <span class="status" data-status>Loading canvas&hellip;</span>
+        </div>
+        <div class="frame-wrap portrait-916">
+          <iframe data-scene src="episodes/007b-orbit-press/scene.html?manual=1&amp;ui=0" title="Episode 007b Orbit Press 1 to 4096 Live Canvas2D" loading="lazy"></iframe>
+        </div>
+        <div class="scene-actions">
+          <a class="btn btn-primary" href="episodes/007b-orbit-press/scene.html" target="_blank" rel="noopener">Open Fullscreen &#8599;</a>
+          <a class="btn" href="https://github.com/RedOdin/codeonlyai/blob/main/episodes/007b-orbit-press/scene.html" target="_blank" rel="noopener">View Source &lt;/&gt;</a>
+        </div>
+      </div>
+
+      <div class="prompt-section inline">
+        <div class="prompt-head">
+          <h3>Simulation Spec (Episode 007b &mdash; Pure Code, 0 AI Video)</h3>
+          <button class="btn btn-primary" data-copy="spec007b" type="button">Copy Spec</button>
+        </div>
+        <pre id="spec007b">Format: Single self-contained HTML5 Canvas2D physics simulation (1080x1920 @ 60fps, 28.4s).
+
+Honesty note: Built with pure procedural Canvas2D physics code (0 AI video generators, 0 external libraries or textures).
+
+Physics &amp; Mechanics:
+- Chaotic 2D orbital containment arena with gravity and Magnus force curving ball trajectories.
+- 12 consecutive x2 doublings: 1 -> 2 -> 4 -> ... -> 2,048 -> 4,096 balls.
+- Every time the inner circle touches the outer boundary OR collapses to a point, every active ball doubles and the unified scene palette flips on impact.
+- Supernova collapse climax at ~26.0s when the final 2,048 -> 4,096 crush detonates from the center.
+- Deterministic window.renderAt(t) for frame-accurate scrubbing and 60fps export.</pre>
+      </div>
+    </div>
+  </section>
+
+  <!-- EPISODE 006 -->
+  <section class="card" id="ep006" data-episode>
+    <div class="ep-head">
+      <div class="ep-title">Episode 006 &mdash; Hydraulic Press Arena (1 &rarr; 32,768 Balls)</div>
+      <div class="ep-meta">Gemini Neon &middot; Pure Canvas2D Physics &middot; 16.5s Real-Time Simulation</div>
+    </div>
+
+    <div class="controls">
+      <button class="btn btn-primary" data-play type="button">Pause</button>
+      <button class="btn" data-replay type="button">Replay 0:00</button>
+      <button class="btn" data-jump="11.1" type="button">Jump to 4-Way Press (11.1s)</button>
+      <div class="scrubber-wrap">
+        <input data-scrubber type="range" min="0" max="16.5" step="0.05" value="0" aria-label="Episode 006 timeline">
+        <span class="timer" data-timer>00:00.0 / 00:16.5</span>
+      </div>
+    </div>
+
+    <div class="grid-solo">
+      <div class="scene-box" data-engine="Live Canvas2D">
+        <div class="scene-top">
+          <div class="model-tag"><span class="dot dot-cyan"></span>Gemini Neon &middot; Single HTML File</div>
+          <span class="status" data-status>Loading canvas&hellip;</span>
+        </div>
+        <div class="frame-wrap portrait-916">
+          <iframe data-scene src="episodes/006-crushing-tube-x2/scene-v2.html?manual=1&amp;ui=0" title="Episode 006 Hydraulic Press Arena 1 to 32768 Live Canvas2D" loading="lazy"></iframe>
+        </div>
+        <div class="scene-actions">
+          <a class="btn btn-primary" href="episodes/006-crushing-tube-x2/scene-v2.html" target="_blank" rel="noopener">Open Fullscreen &#8599;</a>
+          <a class="btn" href="https://github.com/RedOdin/codeonlyai/blob/main/episodes/006-crushing-tube-x2/scene-v2.html" target="_blank" rel="noopener">View Source &lt;/&gt;</a>
+        </div>
+      </div>
+
+      <div class="prompt-section inline">
+        <div class="prompt-head">
+          <h3>Simulation Spec (Episode 006 &mdash; Built with Gemini Neon)</h3>
+          <button class="btn btn-primary" data-copy="spec006" type="button">Copy Spec</button>
+        </div>
+        <pre id="spec006">Format: Single self-contained HTML5 Canvas2D simulation (1080x1920 @ 60fps, 16.5s) written with Gemini (Gemini Neon).
+
+Honesty note: 100% pure procedural Canvas2D code — zero external libraries, zero AI video generators, and zero fake counters (every single ball is simulated and drawn).
+
+Physics &amp; Mechanics:
+- Two giant chrome hydraulic plates slam inside a containment ring locked to 142.8 BPM halftime beats.
+- 15 honest x2 doublings on every slam: 1 -> 2 -> 4 -> ... -> 16,384 -> 32,768 balls.
+- 4-way press locks in at 11.1s under escalating compression before the ring shatters on the 16th blow at 13.66s.
+- Deterministic window.renderAt(t) supporting ?manual=1, ?w=, and ?h= query params for live browser scrubbing and lossless 60fps export.</pre>
+      </div>
+    </div>
+  </section>
+
   <!-- EPISODE 005 -->
   <section class="card" id="ep005" data-episode>
     <div class="ep-head">
@@ -372,7 +621,7 @@
           <span class="status" data-status>Loading shader&hellip;</span>
         </div>
         <div class="frame-wrap">
-          <iframe data-scene src="episodes/005-minecraft-rtx/chatgpt-gpt63-astra.html?manual=1&amp;ui=0" title="ChatGPT GPT-6.3 Astra Minecraft RTX WebGL2" loading="eager"></iframe>
+          <iframe data-scene src="episodes/005-minecraft-rtx/chatgpt-gpt63-astra.html?manual=1&amp;ui=0" title="ChatGPT GPT-6.3 Astra Minecraft RTX WebGL2" loading="lazy"></iframe>
         </div>
         <div class="scene-actions">
           <a class="btn btn-primary" href="episodes/005-minecraft-rtx/chatgpt-gpt63-astra.html" target="_blank" rel="noopener">Open Fullscreen &#8599;</a>
@@ -386,7 +635,7 @@
           <span class="status" data-status>Loading shader&hellip;</span>
         </div>
         <div class="frame-wrap">
-          <iframe data-scene src="episodes/005-minecraft-rtx/gemini-neon.html?manual=1&amp;ui=0" title="Gemini Neon Minecraft RTX WebGL2" loading="eager"></iframe>
+          <iframe data-scene src="episodes/005-minecraft-rtx/gemini-neon.html?manual=1&amp;ui=0" title="Gemini Neon Minecraft RTX WebGL2" loading="lazy"></iframe>
         </div>
         <div class="scene-actions">
           <a class="btn btn-primary" href="episodes/005-minecraft-rtx/gemini-neon.html" target="_blank" rel="noopener">Open Fullscreen &#8599;</a>
@@ -732,18 +981,19 @@ Technical contract: expose window.renderAt(t) (t in seconds, 0..12) for determin
     const boxes = [...section.querySelectorAll('.scene-box')].map((box) => ({
       frame: box.querySelector('[data-scene]'),
       status: box.querySelector('[data-status]'),
+      engine: box.getAttribute('data-engine') || 'Live WebGL2',
     }));
 
     const dur = parseFloat(scrubber.max) || 12.0;
-    const state = { playing: true, simTime: 0, lastNow: performance.now() };
+    const state = { playing: true, visible: true, simTime: 0, lastNow: performance.now() };
 
     function renderBox(box, t) {
       try {
         const w = box.frame.contentWindow;
         if (w && typeof w.renderAt === 'function') {
           w.renderAt(t);
-          if (box.status.textContent !== 'Live WebGL2') {
-            box.status.textContent = w.__shaderStatus === 'ok' ? 'Live WebGL2' : (w.__shaderStatus || 'Ready');
+          if (box.status.textContent !== box.engine) {
+            box.status.textContent = w.__shaderStatus === 'ok' ? box.engine : (w.__shaderStatus || 'Ready');
           }
         }
       } catch (_) {
@@ -786,14 +1036,27 @@ Technical contract: expose window.renderAt(t) (t in seconds, 0..12) for determin
       renderAll(parseFloat(scrubber.value));
     });
 
-    controllers.push({ state, renderAll });
+    controllers.push({ section, state, renderAll });
   });
+
+  if ('IntersectionObserver' in window) {
+    const observer = new IntersectionObserver((entries) => {
+      for (const entry of entries) {
+        const c = controllers.find((item) => item.section === entry.target);
+        if (c) {
+          c.state.visible = entry.isIntersecting;
+          if (entry.isIntersecting) c.state.lastNow = performance.now();
+        }
+      }
+    }, { rootMargin: '200px 0px' });
+    for (const c of controllers) observer.observe(c.section);
+  }
 
   function tick(now) {
     for (const c of controllers) {
       const dt = Math.min(0.1, (now - c.state.lastNow) / 1000);
       c.state.lastNow = now;
-      if (c.state.playing) c.renderAll(c.state.simTime + dt);
+      if (c.state.playing && c.state.visible) c.renderAll(c.state.simTime + dt);
     }
     requestAnimationFrame(tick);
   }

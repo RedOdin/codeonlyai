@@ -1,0 +1,881 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>The Crushing Arena</title>
+<style>
+  html, body {
+    margin: 0;
+    padding: 0;
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #000000;
+  }
+  canvas {
+    display: block;
+    width: min(56.25vh, 100vw);
+    height: min(100vh, 177.7778vw);
+    margin: auto;
+  }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+(() => {
+  const params = new URLSearchParams(location.search);
+  const manual = params.get('manual') === '1';
+  const W = Math.max(100, parseInt(params.get('w') || '1080', 10));
+  const H = Math.max(100, parseInt(params.get('h') || '1920', 10));
+  const DPR = manual ? 1 : Math.min(2, window.devicePixelRatio || 1);
+
+  const canvas = document.getElementById('c');
+  canvas.width = Math.round(W * DPR);
+  canvas.height = Math.round(H * DPR);
+  const ctx = canvas.getContext('2d', { alpha: false });
+  ctx.imageSmoothingEnabled = true;
+
+  // Virtual design space 1080x1920
+  const DW = 1080, DH = 1920;
+  const SX = canvas.width / DW, SY = canvas.height / DH;
+  const CX = 540, CY = 890, R = 415;
+
+  // Exact real snapped halftime kick timestamps from mortals-funk.mp3 @ 32.0s (142.8 BPM — 15/15 honest x2 slams + shatter!)
+  const DURATION = 16.5;
+  const FPS = 60;
+  const TOTAL_FRAMES = Math.round(DURATION * FPS);
+  const DT = 1 / FPS;
+
+  const DROP1 = 3.59;
+  const OVERDRIVE = 11.11;
+  const BREAK_T = 13.66;
+
+  const SLAM_TIMES = [
+    0.61, 1.455, 2.325,
+    3.59, 4.4, 5.24, 6.085, 6.945, 7.78, 8.605, 9.455, 10.28,
+    11.11, 11.945, 12.83,
+    13.66
+  ];
+  const DOUBLING_SET = new Set([
+    0.61, 1.455, 2.325,
+    3.59, 4.4, 5.24, 6.085, 6.945, 7.78, 8.605, 9.455, 10.28,
+    11.11, 11.945, 12.83
+  ]);
+  const MAX_BALLS = 32768;
+
+  // Deterministic PRNG
+  let seed = 20261227;
+  function rnd() {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    return seed / 4294967296;
+  }
+  const clamp = (v, a = 0, b = 1) => v < a ? a : v > b ? b : v;
+  const lerp = (a, b, u) => a + (b - a) * u;
+  const easeOut3 = u => 1 - Math.pow(1 - clamp(u), 3);
+  const easeIn4 = u => Math.pow(clamp(u), 4);
+
+  // Plate angle schedule (Build-up: diagonal +38° -> Drop: snappy rotation per kick -> Overdrive: 4-way cross!)
+  const P2_ANGLES = [
+    0.663, -0.663, 0.0, 0.52, -0.78, 1.5708,
+    -0.68, 0.58, -0.42, 0.785, 0.32, 0.785, 0.785
+  ];
+  function plateAngleAt(t) {
+    if (t < DROP1 - 0.12) return 0.663; // iconic diagonal press during vocal build-up!
+    let idx = 0;
+    for (let i = 0; i < SLAM_TIMES.length; i++) {
+      if (SLAM_TIMES[i] >= DROP1 && t <= SLAM_TIMES[i] + 0.05) {
+        const prevT = i > 0 ? SLAM_TIMES[i - 1] : DROP1 - 0.42;
+        const u = clamp((t - prevT) / Math.max(0.16, SLAM_TIMES[i] - prevT));
+        const a0 = idx === 0 ? 0.663 : P2_ANGLES[(idx - 1) % P2_ANGLES.length];
+        const a1 = P2_ANGLES[idx % P2_ANGLES.length];
+        return lerp(a0, a1, easeOut3(u * 1.55));
+      }
+      if (SLAM_TIMES[i] >= DROP1) idx++;
+    }
+    return P2_ANGLES[(idx - 1) % P2_ANGLES.length] + (t - BREAK_T) * 0.30;
+  }
+
+  // Compute EXACT FULL-STROKE hydraulic plate distance from center (actually CLAPS ALMOST METAL-TO-METAL!)
+  function slamEnvelope(t, timeList = SLAM_TIMES) {
+    // Suspense hold: during pre-drop breath (2.82..3.25s) plates pull WIDE open outside the ring!
+    if (t >= 2.82 && t < 3.25) {
+      return { depth: -0.14, slamIdx: 3, dt: t - DROP1 };
+    }
+    let bestDepth = -1;
+    let slamIdx = -1;
+    let activeDt = 99;
+    for (let i = 0; i < timeList.length; i++) {
+      const st = timeList[i];
+      const dt = t - st;
+      const isDrop = Math.abs(st - DROP1) < 0.02;
+      const windUp = isDrop ? 0.32 : (st < DROP1 ? 0.34 : 0.34);
+      const hold = isDrop ? 0.08 : (st >= BREAK_T - 0.01 ? 0.075 : 0.075);
+      const release = 0.34;
+      if (dt >= -windUp && dt <= hold + release) {
+        let d = 0;
+        if (dt < 0) {
+          const u = (dt + windUp) / windUp;
+          // Brief anticipation cock-back then explosive accelerating crush hitting 1.0 RIGHT at dt=0!
+          d = u < 0.28 ? -0.15 * Math.sin((u / 0.28) * Math.PI) : easeIn4((u - 0.28) / 0.72);
+        } else if (dt < hold) {
+          d = 1.0; // solid metal-to-metal pinch hold!
+        } else {
+          const u = (dt - hold) / release;
+          d = Math.max(0, 1.0 - easeOut3(u));
+        }
+        if (d > bestDepth) {
+          bestDepth = d;
+          slamIdx = i;
+          activeDt = dt;
+        }
+      }
+    }
+    return { depth: bestDepth < -0.5 ? 0 : bestDepth, slamIdx, dt: activeDt };
+  }
+
+  // FULL-STROKE MINIMUM GAP FROM CENTER (px) when depth === 1.0!
+  // Early (1..64 balls): 22–38px from center (44–76px slit — LITERALLY CLAPS SHUT METAL-TO-METAL!)
+  // Mid (128..4,096): 46–102px (squishes whole neon swarm into a tight glowing ribbon!)
+  // Overdrive 4-way (8,192..32,768): 118–146px (hyper-dense glowing rainbow core, ZERO void!)
+  function minPlateDistAt(slamIdx, t, countNow) {
+    if (t >= BREAK_T) {
+      // Snap plates cleanly BACK OPEN on break so the solid rainbow cube explodes visibly outward!
+      const dt = t - BREAK_T;
+      return lerp(142, R + 240, easeOut3(dt / 0.34));
+    }
+    if (countNow <= 16) return 22;   // 44px razor slit — virtually metal-to-metal!
+    if (countNow <= 64) return 34;   // 68px intense pinch!
+    if (countNow <= 256) return 52;
+    if (countNow <= 1024) return 76;
+    if (countNow <= 4096) return 108;
+    if (countNow <= 8192) return 138;
+    if (countNow <= 16384) return 165;
+    return 188;
+  }
+
+  function plateDistAt(t, env, countNow) {
+    const openDist = R + 34;
+    if (t >= BREAK_T) {
+      return minPlateDistAt(SLAM_TIMES.length - 1, t, countNow);
+    }
+    const minD = minPlateDistAt(Math.max(0, env.slamIdx), t, countNow);
+    const stroke = Math.max(0, env.depth);
+    // Slight overshoot pull-back during cock-back (-0.15)
+    if (env.depth < 0) return openDist + Math.abs(env.depth) * 140;
+    return lerp(openDist, minD, stroke);
+  }
+
+  // Pre-rendered crisp glossy sphere sprites (64 hues x 2 rim weights so small 16K–32K pearls stay luminous!)
+  const HUE_COUNT = 64;
+  const sprites = [];
+  const spritesSmall = [];
+  for (let h = 0; h < HUE_COUNT; h++) {
+    // Shift from viral hot magenta (325) -> coral/orange (15) -> gold (48) -> emerald (148) -> cyan (192) -> violet (280)
+    const hue = (322 + (h / HUE_COUNT) * 360) % 360;
+    for (let sm = 0; sm < 2; sm++) {
+      const sc = document.createElement('canvas');
+      sc.width = 64;
+      sc.height = 64;
+      const sx = sc.getContext('2d');
+      const g = sx.createRadialGradient(22, 19, 2, 32, 32, 30);
+      g.addColorStop(0.0, `hsl(${hue}, 100%, ${sm ? 94 : 92}%)`);
+      g.addColorStop(0.32, `hsl(${hue}, 98%, ${sm ? 68 : 64}%)`);
+      g.addColorStop(0.78, `hsl(${hue}, 96%, ${sm ? 54 : 48}%)`);
+      g.addColorStop(1.0, `hsl(${(hue + 18) % 360}, 95%, ${sm ? 38 : 24}%)`);
+      sx.beginPath();
+      sx.arc(32, 32, 29, 0, Math.PI * 2);
+      sx.fillStyle = g;
+      sx.fill();
+      sx.beginPath();
+      sx.ellipse(23, 19, sm ? 10 : 8.5, sm ? 6.2 : 5.2, -0.55, 0, Math.PI * 2);
+      sx.fillStyle = sm ? 'rgba(255,255,255,0.85)' : 'rgba(255,255,255,0.78)';
+      sx.fill();
+      sx.lineWidth = sm ? 0.9 : 2.2;
+      sx.strokeStyle = sm ? 'rgba(0,0,0,0.18)' : 'rgba(0,0,0,0.42)';
+      sx.stroke();
+      if (sm === 0) sprites.push(sc); else spritesSmall.push(sc);
+    }
+  }
+
+  // Build deterministic audio events array (synced to exact real music kicks + metal-to-metal slams!)
+  const audioEvents = window.__audioEvents = [];
+  for (let i = 0; i < SLAM_TIMES.length; i++) {
+    const t = SLAM_TIMES[i];
+    const isBreak = Math.abs(t - BREAK_T) < 0.01;
+    const isDrop = Math.abs(t - DROP1) < 0.01;
+    audioEvents.push({
+      t,
+      type: isBreak ? 'ring_snap' : (isDrop ? 'drop_slam' : 'slam'),
+      intensity: isBreak ? 1.0 : (isDrop ? 1.0 : 0.45 + 0.55 * Math.pow(i / SLAM_TIMES.length, 0.85)),
+      phase: t < DROP1 ? 1 : t < OVERDRIVE ? 2 : t < BREAK_T ? 3 : 4,
+      pan: (i % 2 === 0 ? -0.16 : 0.16),
+    });
+  }
+
+  // Pre-simulate physics: compact per-frame Float32Arrays (fast & 100% deterministic!)
+  function ballRadiusForCount(n, t) {
+    if (n <= 1) return 18;
+    if (n <= 2) return 17;
+    if (n <= 4) return 16;
+    if (n <= 8) return 15;
+    if (n <= 16) return 14;
+    if (n <= 32) return 13;
+    if (n <= 64) return 12;
+    if (n <= 128) return 11;
+    if (n <= 256) return 9.6;
+    if (n <= 512) return 8.2;
+    if (n <= 1024) return 6.9;
+    if (n <= 2048) return 5.8;
+    if (n <= 4096) return 4.9;
+    if (n <= 8192) return 4.1;
+    if (n <= 16384) return 3.35;
+    return 2.7;
+  }
+
+  // Precompute spark bursts & shatter arcs deterministically
+  const sparks = [];
+  for (let i = 0; i < SLAM_TIMES.length; i++) {
+    const list = [];
+    const cnt = i === SLAM_TIMES.length - 1 ? 85 : (SLAM_TIMES[i] >= OVERDRIVE ? 28 : 18);
+    for (let k = 0; k < cnt; k++) {
+      list.push({
+        side: k % 2 === 0 ? 1 : -1,
+        spread: (rnd() - 0.5) * 1.45,
+        speed: 320 + rnd() * 760,
+        len: 10 + rnd() * 26,
+        hue: rnd() < 0.5 ? '#ffffff' : (rnd() < 0.5 ? '#ff79c6' : '#ffe082'),
+        life: 0.16 + rnd() * 0.24,
+      });
+    }
+    sparks.push(list);
+  }
+
+  // Ring shatter arcs (28 flying glowing white segments at BREAK_T!)
+  const ARC_COUNT = 28;
+  const ringArcs = [];
+  for (let i = 0; i < ARC_COUNT; i++) {
+    const a0 = (i / ARC_COUNT) * Math.PI * 2;
+    const a1 = ((i + 1) / ARC_COUNT) * Math.PI * 2;
+    const mid = (a0 + a1) * 0.5;
+    ringArcs.push({
+      a0, a1, mid,
+      spd: 260 + rnd() * 520,
+      rotSpd: (rnd() - 0.5) * 6.5,
+      driftX: (rnd() - 0.5) * 140,
+      driftY: (rnd() - 0.5) * 120,
+    });
+  }
+
+  // Fast physics state & snapshot storage
+  // To keep RAM super lean while storing 1,320 frames of up to 32,768 balls:
+  // Use Int16 quantized coords (range -1200..2280 scaled x8 -> 0.125px precision!)
+  // Wait: 1,320 * avg(~8,000) * 4 bytes ~ 40MB total — totally tiny & ultra-fast!
+  const px = new Float32Array(MAX_BALLS);
+  const py = new Float32Array(MAX_BALLS);
+  const vx = new Float32Array(MAX_BALLS);
+  const vy = new Float32Array(MAX_BALLS);
+  const ph = new Uint8Array(MAX_BALLS); // hue index 0..63
+
+  // Start with 1 bright neon magenta ball already moving briskly!
+  let activeCount = 1;
+  px[0] = CX + 115;
+  py[0] = CY - 95;
+  vx[0] = -390;
+  vy[0] = 280;
+  ph[0] = 0; // hot magenta!
+
+  // Spatial density grid for fast O(N) packing repulsion when N > 128
+  const GW = 56, GH = 56;
+  const cellSize = (R * 2.2) / GW;
+  const gridHead = new Int32Array(GW * GH);
+  const gridNext = new Int32Array(MAX_BALLS);
+
+  const frameCoords = new Array(TOTAL_FRAMES);
+  const frameCounts = new Int32Array(TOTAL_FRAMES);
+  const frameRadii = new Float32Array(TOTAL_FRAMES);
+  const frameHues = new Array(TOTAL_FRAMES);
+  const trail0 = new Float32Array(TOTAL_FRAMES * 2); // silky trail for early hero ball(s)
+
+  const GRAVITY = 860;
+  let slamCursor = 0;
+
+  function stepPlatePush(nx, ny, plateDist, impulseBase) {
+    // Any ball past the inner plane dot((x-CX,y-CY), n) > plateDist is pushed cleanly inside with VOLUME scatter (zero hollow box!)
+    const limit = plateDist;
+    const dense = activeCount >= 2048;
+    for (let i = 0; i < activeCount; i++) {
+      const dx = px[i] - CX;
+      const dy = py[i] - CY;
+      const d = dx * nx + dy * ny;
+      if (d > limit) {
+        // When dense, scatter pushed balls inward across the full chamber depth so the core stays 100% solid & boiling!
+        const extra = dense ? rnd() * Math.max(8, limit * 0.92) : 0;
+        const pen = (d - limit) + extra;
+        px[i] -= nx * pen;
+        py[i] -= ny * pen;
+        const vn = vx[i] * nx + vy[i] * ny;
+        if (vn > -impulseBase * 0.55) {
+          vx[i] -= nx * (vn + impulseBase * (0.65 + 0.55 * rnd()));
+          vy[i] -= ny * (vn + impulseBase * (0.65 + 0.55 * rnd()));
+          const tx = -ny, ty = nx;
+          const sc = (rnd() - 0.5) * impulseBase * 0.75;
+          vx[i] += tx * sc;
+          vy[i] += ty * sc;
+        }
+      }
+    }
+  }
+
+  for (let f = 0; f < TOTAL_FRAMES; f++) {
+    const t = f * DT;
+    const isBroken = t >= BREAK_T;
+
+    // Trigger exact beat slams
+    let slamNow = false;
+    let slamDouble = false;
+    let slamIdxNow = -1;
+    if (slamCursor < SLAM_TIMES.length && t >= SLAM_TIMES[slamCursor] - DT * 0.5) {
+      slamNow = true;
+      slamIdxNow = slamCursor;
+      slamDouble = DOUBLING_SET.has(SLAM_TIMES[slamCursor]);
+      slamCursor++;
+    }
+
+    // Multiply x2 on designated doubling slams (honest real spawned balls!)
+    if (slamDouble && activeCount < MAX_BALLS) {
+      const oldN = activeCount;
+      const newN = Math.min(MAX_BALLS, oldN * 2);
+      const rNow = ballRadiusForCount(newN, t);
+      for (let i = oldN; i < newN; i++) {
+        const pIdx = i - oldN;
+        const ang = rnd() * Math.PI * 2;
+        const off = Math.min(rNow * 1.15, 14);
+        px[i] = px[pIdx] + Math.cos(ang) * off;
+        py[i] = py[pIdx] + Math.sin(ang) * off;
+        const spd = 240 + rnd() * 340;
+        vx[i] = vx[pIdx] * 0.65 + Math.cos(ang) * spd;
+        vy[i] = vy[pIdx] * 0.65 + Math.sin(ang) * spd - 90;
+        // Beautiful rainbow progression per doubling wave!
+        const waveHue = Math.round((slamIdxNow * 4.5) + (i / newN) * 14 + rnd() * 3) & 63;
+        ph[i] = waveHue;
+      }
+      activeCount = newN;
+    }
+
+    const r = ballRadiusForCount(activeCount, t);
+    const angle = plateAngleAt(t);
+    const env = slamEnvelope(t);
+    const plateDist = plateDistAt(t, env, activeCount);
+    const isFourWay = t >= OVERDRIVE - 0.15;
+
+    // 4 substeps for rock-solid zero-tunneling full-stroke metal-to-metal compression!
+    const sub = activeCount > 8192 ? 2 : 4;
+    const hdt = DT / sub;
+    for (let s = 0; s < sub; s++) {
+      for (let i = 0; i < activeCount; i++) {
+        if (!isBroken) {
+          vy[i] += GRAVITY * hdt;
+          px[i] += vx[i] * hdt;
+          py[i] += vy[i] * hdt;
+          const spd2 = vx[i] * vx[i] + vy[i] * vy[i];
+          if (spd2 > 1550 * 1550) {
+            const k = 1550 / Math.sqrt(spd2);
+            vx[i] *= k;
+            vy[i] *= k;
+          }
+        } else {
+          vy[i] += 540 * hdt;
+          px[i] += vx[i] * hdt;
+          py[i] += vy[i] * hdt;
+          vx[i] *= 0.996;
+          vy[i] *= 0.997;
+        }
+      }
+
+      if (!isBroken) {
+        // Active FULL-STROKE hydraulic plate squeezing & blast launches!
+        const safeDist = Math.max(plateDist, r + 4);
+        if (env.depth > 0.18 || (slamNow && s === 0)) {
+          const nx = Math.cos(angle), ny = Math.sin(angle);
+          const imp = slamNow ? (680 + 520 * (t / BREAK_T)) : (320 + 280 * Math.max(0, env.depth));
+          stepPlatePush(nx, ny, safeDist - r * 0.5, imp);
+          stepPlatePush(-nx, -ny, safeDist - r * 0.5, imp);
+          if (isFourWay) {
+            const nx2 = -ny, ny2 = nx;
+            stepPlatePush(nx2, ny2, safeDist - r * 0.5 + 8, imp * 0.92);
+            stepPlatePush(-nx2, -ny2, safeDist - r * 0.5 + 8, imp * 0.92);
+          }
+        }
+
+        // Spatial grid ball-ball soft packing separation so dense swarms spread gorgeously!
+        if (activeCount > 1 && activeCount <= 8192) {
+          gridHead.fill(-1);
+          const minX = CX - R - 20, minY = CY - R - 20;
+          for (let i = 0; i < activeCount; i++) {
+            const gx = clamp(Math.floor((px[i] - minX) / cellSize), 0, GW - 1) | 0;
+            const gy = clamp(Math.floor((py[i] - minY) / cellSize), 0, GH - 1) | 0;
+            const c = gy * GW + gx;
+            gridNext[i] = gridHead[c];
+            gridHead[c] = i;
+          }
+          const minDist = r * 1.92;
+          const minDist2 = minDist * minDist;
+          const pushK = activeCount > 2048 ? 0.24 : 0.42;
+          for (let i = 0; i < activeCount; i++) {
+            const gx = clamp(Math.floor((px[i] - minX) / cellSize), 0, GW - 1) | 0;
+            const gy = clamp(Math.floor((py[i] - minY) / cellSize), 0, GH - 1) | 0;
+            let checked = 0;
+            for (let oy = -1; oy <= 1 && checked < 8; oy++) {
+              const nyI = gy + oy;
+              if (nyI < 0 || nyI >= GH) continue;
+              for (let ox = -1; ox <= 1 && checked < 8; ox++) {
+                const nxI = gx + ox;
+                if (nxI < 0 || nxI >= GW) continue;
+                let j = gridHead[nyI * GW + nxI];
+                while (j !== -1 && checked < 8) {
+                  if (j > i) {
+                    const dx = px[j] - px[i];
+                    const dy = py[j] - py[i];
+                    const d2 = dx * dx + dy * dy;
+                    if (d2 > 0.0001 && d2 < minDist2) {
+                      const d = Math.sqrt(d2);
+                      const ov = (minDist - d) * pushK;
+                      const ux = dx / d, uy = dy / d;
+                      px[i] -= ux * ov; py[i] -= uy * ov;
+                      px[j] += ux * ov; py[j] += uy * ov;
+                      checked++;
+                    }
+                  }
+                  j = gridNext[j];
+                }
+              }
+            }
+          }
+        } else if (activeCount > 8192) {
+          // Ultra-fast radial/vortex swirl + subtle separation impulse at 16K–32K balls!
+          const sw = 1.6 + 1.2 * Math.sin(t * 3.1);
+          for (let i = 0; i < activeCount; i++) {
+            const dx = px[i] - CX, dy = py[i] - CY;
+            const d = Math.sqrt(dx * dx + dy * dy) + 1;
+            if (d < R * 0.92 && (i & 3) === (f & 3)) {
+              // Gentle outward pressure so 32,768 jewel spheres fill the whole circle vividly!
+              vx[i] += (dx / d) * 65 * hdt;
+              vy[i] += (dy / d) * 65 * hdt;
+            }
+            // Swirling rainbow momentum
+            vx[i] += (-dy / d) * sw * hdt * 40;
+            vy[i] += (dx / d) * sw * hdt * 40;
+          }
+        }
+
+        // Strict circular arena containment (0 clipping outside white ring before BREAK_T!)
+        const maxR = R - r - 2;
+        const maxR2 = maxR * maxR;
+        let bounceSampled = false;
+        for (let i = 0; i < activeCount; i++) {
+          const dx = px[i] - CX;
+          const dy = py[i] - CY;
+          const d2 = dx * dx + dy * dy;
+          if (d2 > maxR2) {
+            const d = Math.sqrt(d2);
+            const nx = dx / d, ny = dy / d;
+            px[i] = CX + nx * maxR;
+            py[i] = CY + ny * maxR;
+            const vn = vx[i] * nx + vy[i] * ny;
+            if (vn > 0) {
+              const e = activeCount < 64 ? 0.96 : 0.86;
+              vx[i] -= (1 + e) * vn * nx;
+              vy[i] -= (1 + e) * vn * ny;
+              // Record sparse crisp bounce micro-clicks early so audio feels alive!
+              if (!bounceSampled && activeCount <= 256 && Math.abs(vn) > 180 && (f % 3 === 0)) {
+                bounceSampled = true;
+                audioEvents.push({
+                  t,
+                  type: 'bounce',
+                  intensity: clamp(Math.abs(vn) / 700, 0.25, 0.95),
+                  pan: clamp((px[i] - CX) / R, -0.8, 0.8),
+                  pitch: clamp(0.85 + 0.5 * (activeCount / 256), 0.85, 1.45),
+                });
+              }
+            }
+          }
+        }
+      } else if (slamNow && s === 0) {
+        // HUGE outward radial blast RIGHT on BREAK_T = 18.49s!
+        for (let i = 0; i < activeCount; i++) {
+          const dx = px[i] - CX;
+          const dy = py[i] - CY;
+          const d = Math.sqrt(dx * dx + dy * dy) + 1;
+          const blast = 60 + Math.pow(rnd(), 1.25) * 1420;
+          vx[i] = (dx / d) * blast + (rnd() - 0.5) * 320;
+          vy[i] = (dy / d) * blast - 260 + (rnd() - 0.5) * 320;
+        }
+      }
+    }
+
+    // Seamless continuous spatial rainbow wave (ZERO atan2 branch-cut seam!)
+    if (!isBroken && activeCount >= 64) {
+      const waveOff = t * 14;
+      for (let i = 0; i < activeCount; i++) {
+        const nx = (px[i] - (CX - R)) / (R * 2);
+        const ny = (py[i] - (CY - R)) / (R * 2);
+        const wave = ((ny * 0.72 + nx * 0.28) * HUE_COUNT * 0.85 + Math.sin(nx * Math.PI * 2 + t * 1.4) * 4.0 + waveOff);
+        ph[i] = ((Math.floor(wave) % HUE_COUNT) + HUE_COUNT) % HUE_COUNT;
+      }
+    }
+
+    // Save compact quantized Int16 frame snapshot
+    const buf = new Int16Array(activeCount * 2);
+    const hBuf = new Uint8Array(activeCount);
+    for (let i = 0; i < activeCount; i++) {
+      buf[i * 2] = Math.round(px[i] * 8);
+      buf[i * 2 + 1] = Math.round(py[i] * 8);
+      hBuf[i] = ph[i];
+    }
+    frameCoords[f] = buf;
+    frameCounts[f] = activeCount;
+    frameRadii[f] = r;
+    frameHues[f] = hBuf;
+    trail0[f * 2] = px[0];
+    trail0[f * 2 + 1] = py[0];
+  }
+
+  // Draw one massive brushed-chrome hydraulic press plate (inspired directly by @lapataaaate!)
+  function drawChromePlate(angle, distFromCenter, sign, etchText, flashAmt, customFaceH = 560) {
+    ctx.save();
+    ctx.translate(CX, CY);
+    ctx.rotate(angle);
+    // sign = +1 means plate sits on +X side pushing toward -X; -1 means opposite
+    ctx.scale(sign, 1);
+
+    const plateW = 72;         // heavy steel head thickness
+    const plateH = customFaceH; // trims cleanly in 4-way overdrive so corners meet like a real die!
+    const xFace = distFromCenter;
+
+    // 1. Giant ribbed telescopic hydraulic piston cylinder extending FAR past screen edges even at full clap!
+    const cylW = 240;
+    const cylLen = 1180;
+    const cg = ctx.createLinearGradient(xFace + plateW, -cylW * 0.5, xFace + plateW, cylW * 0.5);
+    cg.addColorStop(0.0, '#14171c');
+    cg.addColorStop(0.18, '#6f7782');
+    cg.addColorStop(0.32, '#e2e8f0');
+    cg.addColorStop(0.45, '#8c96a4');
+    cg.addColorStop(0.68, '#282d35');
+    cg.addColorStop(0.86, '#a5aeb9');
+    cg.addColorStop(1.0, '#101216');
+    ctx.fillStyle = cg;
+    ctx.fillRect(xFace + plateW - 4, -cylW * 0.5, cylLen, cylW);
+
+    // Horizontal steel cylinder collar bands / ribs along full stroke length!
+    ctx.fillStyle = 'rgba(0,0,0,0.48)';
+    for (let rx = xFace + plateW + 58; rx < xFace + plateW + 1060; rx += 76) {
+      ctx.fillRect(rx, -cylW * 0.5, 10, cylW);
+      ctx.fillStyle = 'rgba(255,255,255,0.22)';
+      ctx.fillRect(rx + 10, -cylW * 0.5, 4, cylW);
+      ctx.fillStyle = 'rgba(0,0,0,0.48)';
+    }
+
+    // 2. Main machined steel plate head (chamfered corners)
+    const ch = 12;
+    ctx.beginPath();
+    ctx.moveTo(xFace + ch, -plateH * 0.5);
+    ctx.lineTo(xFace + plateW, -plateH * 0.5);
+    ctx.lineTo(xFace + plateW, plateH * 0.5);
+    ctx.lineTo(xFace + ch, plateH * 0.5);
+    ctx.lineTo(xFace, plateH * 0.5 - ch);
+    ctx.lineTo(xFace, -plateH * 0.5 + ch);
+    ctx.closePath();
+
+    const pg = ctx.createLinearGradient(xFace, -plateH * 0.5, xFace, plateH * 0.5);
+    pg.addColorStop(0.0, '#1a1e24');
+    pg.addColorStop(0.12, '#bcc6d2');
+    pg.addColorStop(0.24, '#f6f8fb');
+    pg.addColorStop(0.42, '#7d8794');
+    pg.addColorStop(0.65, '#d5dde7');
+    pg.addColorStop(0.84, '#4c545e');
+    pg.addColorStop(1.0, '#15181d');
+    ctx.fillStyle = pg;
+    ctx.fill();
+
+    // Crisp rim highlight on crushing face
+    ctx.lineWidth = 2.5;
+    ctx.strokeStyle = flashAmt > 0.05 ? `rgba(255, 255, 255, ${0.7 + 0.3 * flashAmt})` : 'rgba(255,255,255,0.42)';
+    ctx.stroke();
+
+    // Glowing impact edge bar on slam hit
+    if (flashAmt > 0.02) {
+      ctx.fillStyle = `rgba(255, 240, 250, ${clamp(flashAmt * 0.9)})`;
+      ctx.fillRect(xFace - 1, -plateH * 0.44, 7, plateH * 0.88);
+    }
+
+    // 3. Recessed machined steel rivets along the plate face (skip center slot when etched label is present!)
+    const rivetCount = 8;
+    for (let i = 0; i < rivetCount; i++) {
+      const ry = -plateH * 0.42 + (i / (rivetCount - 1)) * (plateH * 0.84);
+      if (etchText && Math.abs(ry) < 88) continue; // clean smooth nameplate gap for CodeOnly AI!
+      const rx = xFace + plateW * 0.48;
+      ctx.beginPath();
+      ctx.arc(rx, ry, 7.5, 0, Math.PI * 2);
+      ctx.fillStyle = '#1b1f26';
+      ctx.fill();
+      ctx.beginPath();
+      ctx.arc(rx - 1.5, ry - 1.5, 4.2, 0, Math.PI * 2);
+      ctx.fillStyle = '#8b95a3';
+      ctx.fill();
+    }
+
+    // 4. Tiny clean etched watermark on one plate (zero screen clutter, like NexusBoxLab!)
+    if (etchText) {
+      ctx.save();
+      ctx.translate(xFace + plateW * 0.50, 0);
+      const baseRot = sign > 0 ? Math.PI / 2 : -Math.PI / 2;
+      const worldA = angle + baseRot;
+      const flip = Math.cos(worldA) < 0 ? Math.PI : 0;
+      ctx.rotate(baseRot + flip);
+      ctx.font = '800 22px -apple-system, BlinkMacSystemFont, "SF Pro Display", "Inter", sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillStyle = 'rgba(12, 16, 22, 0.72)';
+      ctx.fillText(etchText, 0, 0);
+      ctx.restore();
+    }
+
+    ctx.restore();
+  }
+
+  let lastTelemetry = { balls: 1, slams: 0, phase: 'groove', shattered: false };
+  window.getTelemetry = () => ({ ...lastTelemetry });
+
+  function renderFrame(tRaw) {
+    const t = clamp(tRaw, 0, DURATION);
+    const f = Math.min(TOTAL_FRAMES - 1, Math.max(0, Math.round(t * FPS)));
+    const count = frameCounts[f];
+    const r = frameRadii[f];
+    const coords = frameCoords[f];
+    const hues = frameHues[f];
+    const angle = plateAngleAt(t);
+    const env = slamEnvelope(t);
+    const plateDistNow = plateDistAt(t, env, count);
+    const isBroken = t >= BREAK_T;
+    const isFourWay = t >= OVERDRIVE - 0.15;
+
+    let slamsDone = 0;
+    for (let i = 0; i < SLAM_TIMES.length; i++) if (t >= SLAM_TIMES[i]) slamsDone++;
+
+    // Camera micro-shake on every real beat slam (BIGGER shake on the 3.59s DROP & 18.695s SHATTER!)
+    let shakeX = 0, shakeY = 0;
+    if (env.dt >= 0 && env.dt < 0.16) {
+      const isDropHit = Math.abs(t - DROP1) < 0.16;
+      const mag = (isBroken ? 26 : isDropHit ? 18 : (7.0 + 9.5 * (slamsDone / SLAM_TIMES.length))) * (1 - env.dt / 0.16);
+      shakeX = Math.sin(t * 220 + 0.7) * mag * Math.cos(angle);
+      shakeY = Math.cos(t * 250 + 1.3) * mag * (isBroken ? 1 : Math.abs(Math.sin(angle)) + 0.45);
+    }
+
+    // Impact flash intensity fading cleanly over 0.18s
+    const flashAmt = (env.dt >= 0 && env.dt < 0.20) ? Math.pow(1 - env.dt / 0.20, 1.8) : 0;
+
+    // 1. PURE #000000 BLACK VOID (ZERO grey/blue studio clutter!)
+    ctx.setTransform(SX, 0, 0, SY, 0, 0);
+    ctx.fillStyle = '#000000';
+    ctx.fillRect(0, 0, DW, DH);
+
+    ctx.save();
+    ctx.translate(shakeX, shakeY);
+
+    // 2. Crisp motion trail for single early ball (t < 2.4s)
+    if (count <= 4 && !isBroken) {
+      const tLen = Math.min(f, 16);
+      ctx.lineCap = 'round';
+      for (let k = tLen; k >= 1; k--) {
+        const a = (1 - k / (tLen + 1)) * 0.48;
+        ctx.beginPath();
+        ctx.moveTo(trail0[(f - k) * 2], trail0[(f - k) * 2 + 1]);
+        ctx.lineTo(trail0[(f - k + 1) * 2], trail0[(f - k + 1) * 2 + 1]);
+        ctx.strokeStyle = `rgba(255, 70, 175, ${a.toFixed(3)})`;
+        ctx.lineWidth = r * 1.35 * (1 - k / (tLen + 2));
+        ctx.stroke();
+      }
+    }
+
+    // 3. Draw ALL active real balls using crisp pre-rendered glossy sphere sprites (lightweight rim when dense!)
+    const activeAtlas = r <= 4.5 ? spritesSmall : sprites;
+    const drawSz = r <= 4.5 ? r * 2.38 : r * 2.18;
+    const half = drawSz * 0.5;
+    for (let i = 0; i < count; i++) {
+      const bx = coords[i * 2] * 0.125;
+      const by = coords[i * 2 + 1] * 0.125;
+      if (bx < -40 || bx > DW + 40 || by < -40 || by > DH + 40) continue;
+      ctx.drawImage(activeAtlas[hues[i] & 63], bx - half, by - half, drawSz, drawSz);
+    }
+
+    // 4. Crisp Pure-White Circular Arena (or shattered glowing white arcs after BREAK_T!)
+    if (!isBroken) {
+      // Subtle strain glow right before break
+      if (t > OVERDRIVE) {
+        const pGlow = clamp((t - OVERDRIVE) / (BREAK_T - OVERDRIVE));
+        ctx.beginPath();
+        ctx.arc(CX, CY, R, 0, Math.PI * 2);
+        ctx.lineWidth = 10 + 14 * flashAmt;
+        ctx.strokeStyle = `rgba(255, 75, 165, ${(0.12 + 0.30 * pGlow * flashAmt).toFixed(3)})`;
+        ctx.stroke();
+      }
+      ctx.beginPath();
+      // Dynamic physical ring dent along the hit axis!
+      const dent = Math.max(0, env.depth) * (isFourWay ? 14 : 18);
+      if (dent > 0.5) {
+        const segs = 120;
+        for (let s = 0; s <= segs; s++) {
+          const a = (s / segs) * Math.PI * 2;
+          const d1 = Math.pow(Math.abs(Math.cos(a - angle)), 8);
+          const d2 = isFourWay ? Math.pow(Math.abs(Math.sin(a - angle)), 8) : 0;
+          const rr = R - dent * Math.max(d1, d2);
+          const x = CX + Math.cos(a) * rr;
+          const y = CY + Math.sin(a) * rr;
+          if (s === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+        }
+        ctx.closePath();
+      } else {
+        ctx.arc(CX, CY, R, 0, Math.PI * 2);
+      }
+      ctx.lineWidth = 5.0 + 2.5 * flashAmt;
+      ctx.strokeStyle = '#FFFFFF';
+      ctx.stroke();
+    } else {
+      // Flying shattered white curved arc segments bursting outward FROM the actual rim R=415!
+      const dt = t - BREAK_T;
+      const fade = clamp(1 - dt / 2.6);
+      ctx.lineWidth = 6.0;
+      ctx.lineCap = 'round';
+      ctx.strokeStyle = `rgba(255, 255, 255, ${fade.toFixed(3)})`;
+      for (let i = 0; i < ringArcs.length; i++) {
+        const arc = ringArcs[i];
+        const rx0 = CX + Math.cos(arc.mid) * R;
+        const ry0 = CY + Math.sin(arc.mid) * R;
+        const dist = arc.spd * dt;
+        const ax = rx0 + Math.cos(arc.mid) * dist + arc.driftX * dt;
+        const ay = ry0 + Math.sin(arc.mid) * dist + arc.driftY * dt + 280 * dt * dt;
+        ctx.save();
+        ctx.translate(ax, ay);
+        ctx.rotate(arc.rotSpd * dt);
+        ctx.beginPath();
+        ctx.arc(-Math.cos(arc.mid) * R, -Math.sin(arc.mid) * R, R, arc.a0, arc.a1);
+        ctx.stroke();
+        ctx.restore();
+      }
+    }
+
+    // 5. Massive Brushed-Chrome Hydraulic Press Plates (TRUE FULL-STROKE TO CENTER!)
+    const plateDist = plateDistNow;
+    const faceH = isFourWay && !isBroken ? Math.min(540, Math.max(260, plateDist * 2 + 128)) : 560;
+    drawChromePlate(angle, plateDist, 1, 'CodeOnly AI', flashAmt, faceH);
+    drawChromePlate(angle, plateDist, -1, '', flashAmt, faceH);
+    if (isFourWay) {
+      const slideIn = easeOut3((t - (OVERDRIVE - 0.15)) / 0.40);
+      const dist2 = lerp(R + 360, plateDist, slideIn);
+      const faceH2 = !isBroken ? Math.min(540, Math.max(260, dist2 * 2 + 128)) : 560;
+      drawChromePlate(angle + Math.PI * 0.5, dist2, 1, '', flashAmt * 0.85, faceH2);
+      drawChromePlate(angle + Math.PI * 0.5, dist2, -1, '', flashAmt * 0.85, faceH2);
+    }
+
+    // 6. Hot Metallic Spark Showers erupting right from the FULL-STROKE metal-to-metal pinch edge!
+    for (let i = 0; i < SLAM_TIMES.length; i++) {
+      const dt = t - SLAM_TIMES[i];
+      if (dt < 0 || dt > 0.45) continue;
+      const a = plateAngleAt(SLAM_TIMES[i]);
+      const pCountEst = Math.min(MAX_BALLS, 1 << Math.min(15, [...DOUBLING_SET].filter(d => d <= SLAM_TIMES[i]).length));
+      const pDistHit = minPlateDistAt(i, SLAM_TIMES[i], pCountEst);
+      const list = sparks[i];
+      ctx.lineCap = 'round';
+      for (let k = 0; k < list.length; k++) {
+        const sp = list[k];
+        if (dt > sp.life) continue;
+        const u = dt / sp.life;
+        const originA = a + (sp.side > 0 ? 0 : Math.PI);
+        const sx0 = CX + Math.cos(originA) * pDistHit;
+        const sy0 = CY + Math.sin(originA) * pDistHit;
+        // Shoot wildly sideways along the steel seam like real metal-on-metal sparks!
+        const dirA = originA + (k % 2 === 0 ? Math.PI * 0.5 : -Math.PI * 0.5) + sp.spread * 0.65;
+        const px0 = sx0 + Math.cos(dirA) * (sp.speed * dt);
+        const py0 = sy0 + Math.sin(dirA) * (sp.speed * dt) + 240 * dt * dt;
+        const tail = sp.len * (1 - u * 0.55);
+        ctx.beginPath();
+        ctx.moveTo(px0, py0);
+        ctx.lineTo(px0 - Math.cos(dirA) * tail, py0 - Math.sin(dirA) * tail);
+        ctx.strokeStyle = sp.hue;
+        ctx.globalAlpha = 1 - u;
+        ctx.lineWidth = 3.5 * (1 - u * 0.5);
+        ctx.stroke();
+      }
+      ctx.globalAlpha = 1;
+    }
+
+    // Brief subtle break flash ring (lets the 28 shattered flying white arcs dominate the silhouette!)
+    if (isBroken && t - BREAK_T < 0.22) {
+      const u = (t - BREAK_T) / 0.22;
+      ctx.beginPath();
+      ctx.arc(CX, CY, lerp(R * 0.96, R * 1.42, easeOut3(u)), 0, Math.PI * 2);
+      ctx.lineWidth = 7 * (1 - u);
+      ctx.strokeStyle = `rgba(255, 255, 255, ${(0.34 * (1 - u)).toFixed(3)})`;
+      ctx.stroke();
+    }
+
+    ctx.restore();
+
+    // 7. ONLY ONE ULTRA-CLEAN COUNTER NUMBER (thick black stroke + soft dark backing so crystal-clear over chrome pistons & confetti!)
+    const pop = (env.dt >= 0 && env.dt < 0.16) ? (1 + 0.18 * (1 - env.dt / 0.16)) : 1.0;
+    const cntHue = count >= 8192 ? '#ffffff' : (count >= 1024 ? '#ff7ac6' : '#ff47a3');
+    const txt = count.toLocaleString('en-US');
+    ctx.save();
+    ctx.translate(CX, 1438);
+    // Soft radial dark backing behind counter so bright cylinder ribs never slice through digits
+    const bk = ctx.createRadialGradient(0, 0, 20, 0, 0, 210);
+    bk.addColorStop(0.0, 'rgba(0,0,0,0.82)');
+    bk.addColorStop(0.55, 'rgba(0,0,0,0.48)');
+    bk.addColorStop(1.0, 'rgba(0,0,0,0)');
+    ctx.fillStyle = bk;
+    ctx.beginPath();
+    ctx.ellipse(0, 0, 230, 88, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.scale(pop, pop);
+    ctx.font = '900 104px -apple-system, BlinkMacSystemFont, "SF Pro Display", "Inter", system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.lineJoin = 'round';
+    ctx.miterLimit = 2;
+    ctx.lineWidth = 18;
+    ctx.strokeStyle = 'rgba(0,0,0,0.92)';
+    ctx.strokeText(txt, 0, 0);
+    ctx.fillStyle = cntHue;
+    if (count >= 8192) {
+      ctx.shadowColor = 'rgba(255, 71, 163, 0.78)';
+      ctx.shadowBlur = 22;
+    }
+    ctx.fillText(txt, 0, 0);
+    ctx.restore();
+
+    lastTelemetry = {
+      balls: count,
+      slams: slamsDone,
+      phase: isBroken ? 'shatter' : isFourWay ? 'overdrive' : t >= DROP1 ? 'rotate' : 'groove',
+      shattered: isBroken
+    };
+  }
+
+  window.renderAt = renderFrame;
+  renderFrame(0);
+  window.__shaderStatus = 'ok';
+
+  if (!manual) {
+    const t0 = performance.now();
+    const loop = (now) => {
+      renderFrame(((now - t0) / 1000) % DURATION);
+      requestAnimationFrame(loop);
+    };
+    requestAnimationFrame(loop);
+  }
+})();
+</script>
+</body>
+</html>
